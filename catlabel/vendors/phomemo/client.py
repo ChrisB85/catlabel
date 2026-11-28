@@ -157,17 +157,18 @@ class PhomemoClient(BasePrinterClient):
     def _place_on_head(
         img: Image.Image, print_width_px: int, alignment: str | None = None
     ) -> Image.Image:
-        """Pad a narrow label to the head width where the paper sits.
+        """Pad a narrow label to the head width on the side the roll rests against.
 
         The raster header carries the image's own width and the printer starts
-        it at column 0, so a label narrower than the head is placed explicitly:
-        "left" keeps column 0, "right" ends at the last column, and anything
-        else (the default) centres it.
+        it at column 0, so a label narrower than the head is placed explicitly.
+        A roll is never exactly centred, so it rests against a wall: "right"
+        (seen from the paper exit) is raster column 0, and "left" - also the
+        default - ends at the last column. Measured on an M02 Pro.
         """
         if img.width >= print_width_px:
             return img
         spare = print_width_px - img.width
-        offset = 0 if alignment == "left" else spare if alignment == "right" else spare // 2
+        offset = 0 if alignment == "right" else spare
         canvas = Image.new("RGB", (print_width_px, img.height), "white")
         with img.convert("RGB") as rgb:
             canvas.paste(rgb, (offset, 0))
@@ -470,7 +471,7 @@ class PhomemoClient(BasePrinterClient):
                     source_size[1],
                     working_image.width,
                     working_image.height,
-                    getattr(self.printer_profile, "paper_alignment", None) or "center",
+                    getattr(self.printer_profile, "paper_alignment", None) or "left",
                     feed,
                     getattr(self.printer_profile, "feed_lines", None),
                     getattr(self.settings, "feed_lines", None),

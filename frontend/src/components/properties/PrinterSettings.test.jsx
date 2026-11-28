@@ -64,14 +64,15 @@ test('paper alignment is offered where the printer supports it and saved with th
   const api = vi.spyOn(apiClient, 'apiJson').mockResolvedValue({ ...profile, paper_alignment: 'left' });
   await mount();
   const select = container.querySelector('select[name=paper_alignment]');
-  expect(select.value).toBe('center');
+  expect(select.value).toBe('left');
+  expect([...select.options].map(option => option.value)).toEqual(['left', 'right']);
   await act(() => {
-    select.value = 'left';
+    select.value = 'right';
     select.dispatchEvent(new Event('change', { bubbles: true }));
   });
-  expect(useStore.getState().printerProfile.paper_alignment).toBe('left');
+  expect(useStore.getState().printerProfile.paper_alignment).toBe('right');
   await save();
-  expect(JSON.parse(api.mock.calls[0][1].body).paper_alignment).toBe('left');
+  expect(JSON.parse(api.mock.calls[0][1].body).paper_alignment).toBe('right');
 });
 
 test('paper alignment stays hidden for printers that place the label themselves', async () => {

@@ -26,30 +26,20 @@ def _black(width: int, height: int = 4) -> Image.Image:
     return Image.new("RGB", (width, height), "black")
 
 
-class CenterOnPrintWidthTests(unittest.TestCase):
+class PlaceOnHeadTests(unittest.TestCase):
     def test_narrow_image_is_padded_to_the_head_width(self) -> None:
         result = PhomemoClient._place_on_head(_black(568), 576)
         self.assertEqual(result.width, 576)
         self.assertEqual(result.height, 4)
 
-    def test_content_is_centered_with_white_padding(self) -> None:
-        result = PhomemoClient._place_on_head(_black(568), 576).convert("RGB")
-        left_pad = (576 - 568) // 2
-
-        self.assertEqual(result.getpixel((0, 0)), (255, 255, 255))
-        self.assertEqual(result.getpixel((left_pad - 1, 0)), (255, 255, 255))
-        self.assertEqual(result.getpixel((left_pad, 0)), (0, 0, 0))
-        self.assertEqual(result.getpixel((left_pad + 568 - 1, 0)), (0, 0, 0))
-        self.assertEqual(result.getpixel((left_pad + 568, 0)), (255, 255, 255))
-        self.assertEqual(result.getpixel((575, 0)), (255, 255, 255))
-
-    def test_odd_difference_puts_the_extra_dot_on_the_right(self) -> None:
-        result = PhomemoClient._place_on_head(_black(567), 576).convert("RGB")
-
-        self.assertEqual(result.getpixel((3, 0)), (255, 255, 255))
-        self.assertEqual(result.getpixel((4, 0)), (0, 0, 0))
-        self.assertEqual(result.getpixel((570, 0)), (0, 0, 0))
-        self.assertEqual(result.getpixel((571, 0)), (255, 255, 255))
+    def test_padding_is_white_and_on_the_side_away_from_the_roll(self) -> None:
+        for alignment, black in (("left", (8, 575)), ("right", (0, 567))):
+            with self.subTest(alignment=alignment):
+                result = PhomemoClient._place_on_head(_black(568), 576, alignment)
+                result = result.convert("RGB")
+                columns = [x for x in range(576) if result.getpixel((x, 0)) == (0, 0, 0)]
+                self.assertEqual((columns[0], columns[-1]), black)
+                self.assertEqual(len(columns), 568)
 
     def test_image_at_head_width_is_returned_unchanged(self) -> None:
         source = _black(576)
@@ -81,7 +71,7 @@ class PrintImageAlignmentTests(unittest.TestCase):
 
         self.client._print_m02 = capture
 
-    def test_label_narrower_than_the_head_is_centered_before_printing(self) -> None:
+    def test_label_narrower_than_the_head_is_padded_before_printing(self) -> None:
         # The canvas is rendered at the printer's own dpi, so a 48 mm design on a
         # 300 dpi head arrives as 567 px and must keep that size.
         asyncio.run(self.client.print_images([_black(567, 10)]))
@@ -90,11 +80,9 @@ class PrintImageAlignmentTests(unittest.TestCase):
         self.assertEqual(self.printed[0].width, 576)
 
         printed = self.printed[0].convert("RGB")
-        left_pad = (576 - 567) // 2
-        self.assertEqual(printed.getpixel((0, 0)), (255, 255, 255))
-        self.assertEqual(printed.getpixel((575, 0)), (255, 255, 255))
-        self.assertEqual(printed.getpixel((left_pad, 0)), (0, 0, 0))
-        self.assertEqual(printed.getpixel((left_pad + 566, 0)), (0, 0, 0))
+        self.assertEqual(printed.getpixel((8, 0)), (255, 255, 255))
+        self.assertEqual(printed.getpixel((9, 0)), (0, 0, 0))
+        self.assertEqual(printed.getpixel((575, 0)), (0, 0, 0))
 
     def test_a_300_dpi_head_does_not_rescale_the_rendered_canvas(self) -> None:
         asyncio.run(self.client.print_images([_black(567, 10)]))
@@ -122,23 +110,25 @@ class PrintImageAlignmentTests(unittest.TestCase):
     def _black_columns(self, printed: Image.Image) -> list[int]:
         return [x for x in range(printed.width) if printed.getpixel((x, 0)) == (0, 0, 0)]
 
-    def test_narrow_paper_held_at_the_start_of_the_head_prints_there(self) -> None:
-        # A 25 mm roll held against one wall of a 48 mm head.
+    # Measured on an M02 Pro with a 25 mm roll against the left wall seen from
+    # the paper exit: only a label ending at the last raster column landed on it.
+    def test_roll_against_the_left_wall_prints_at_the_end_of_the_raster(self) -> None:
         printed = self._print_with_alignment("left")
         self.assertEqual(printed.width, 576)
         columns = self._black_columns(printed)
-        self.assertEqual((columns[0], columns[-1]), (0, 295))
-
-    def test_narrow_paper_held_at_the_end_of_the_head_prints_there(self) -> None:
-        printed = self._print_with_alignment("right")
-        columns = self._black_columns(printed)
         self.assertEqual((columns[0], columns[-1]), (280, 575))
 
-    def test_centre_stays_the_default_alignment(self) -> None:
+    def test_roll_against_the_right_wall_prints_at_the_start_of_the_raster(self) -> None:
+        columns = self._black_columns(self._print_with_alignment("right"))
+        self.assertEqual((columns[0], columns[-1]), (0, 295))
+
+    def test_left_wall_is_the_default_including_retired_centre(self) -> None:
+        # A roll is never placed exactly in the middle, so centring was dropped;
+        # profiles saved with it fall back to the default wall.
         for alignment in (None, "center"):
             with self.subTest(alignment=alignment):
                 columns = self._black_columns(self._print_with_alignment(alignment))
-                self.assertEqual((columns[0], columns[-1]), (140, 435))
+                self.assertEqual((columns[0], columns[-1]), (280, 575))
 
     def test_label_wider_than_the_head_is_still_scaled_down(self) -> None:
         asyncio.run(self.client.print_images([_black(800, 10)]))

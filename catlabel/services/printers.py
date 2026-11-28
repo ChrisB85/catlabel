@@ -36,7 +36,8 @@ class PrinterProfileUpdate(BaseModel):
     paper_alignment: str | None = None
 
 
-PAPER_ALIGNMENTS = frozenset({"left", "center", "right"})
+# The wall the roll rests against, seen from the paper exit.
+PAPER_ALIGNMENTS = frozenset({"left", "right"})
 
 
 # This is the one process-local discovery cache used by direct service callers.

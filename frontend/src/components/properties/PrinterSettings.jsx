@@ -265,17 +265,16 @@ export default function PrinterSettings() {
           <label className={labelClass} htmlFor={`${tabId}-paper-alignment`}>Paper Position</label>
           <select id={`${tabId}-paper-alignment`}
             name="paper_alignment"
-            value={printerProfile?.paper_alignment || 'center'}
+            value={printerProfile?.paper_alignment === 'right' ? 'right' : 'left'}
             onChange={handleProfileChange}
             disabled={!selectedPrinter}
             className={inputClass}
           >
-            <option value="left">Left edge of the head</option>
-            <option value="center">Centre of the head</option>
-            <option value="right">Right edge of the head</option>
+            <option value="left">Against the left wall</option>
+            <option value="right">Against the right wall</option>
           </select>
           <p className="text-[11px] text-neutral-600 dark:text-neutral-300 mt-1">
-            Where paper narrower than the print head sits. Labels as wide as the head are unaffected.
+            Which wall a roll narrower than the print head rests against, looking at the paper exit. Labels as wide as the head are unaffected.
           </p>
         </div>
       )}
