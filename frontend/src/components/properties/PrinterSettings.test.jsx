@@ -78,3 +78,12 @@ test('paper alignment stays hidden for printers that place the label themselves'
   await mount();
   expect(container.querySelector('select[name=paper_alignment]')).toBeNull();
 });
+
+test('save sends only the fields the profile update accepts', async () => {
+  // The stored profile also carries id, mac_address, name, transport and
+  // default_darkness, which the server rejects as extra inputs.
+  const api = vi.spyOn(apiClient, 'apiJson').mockResolvedValue(profile);
+  await mount(); await save();
+  expect(Object.keys(JSON.parse(api.mock.calls[0][1].body)).sort())
+    .toEqual(['energy', 'feed_lines', 'paper_alignment', 'paper_mode', 'speed']);
+});

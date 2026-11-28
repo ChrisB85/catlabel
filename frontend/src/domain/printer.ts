@@ -232,6 +232,17 @@ export const isPrinterProfile = (value: unknown): value is PrinterProfile => (
   && (value.paper_alignment === undefined || isNullableString(value.paper_alignment))
 );
 
+// The profile update accepts only these fields and rejects anything else, so
+// the stored profile (which also carries id, mac_address, name, transport and
+// default_darkness) is never sent as is. Empty strings clear the choices.
+export const printerProfileUpdate = (profile: Partial<PrinterProfile>) => ({
+  speed: profile.speed ?? null,
+  energy: profile.energy ?? null,
+  feed_lines: profile.feed_lines ?? null,
+  paper_mode: profile.paper_mode || '',
+  paper_alignment: profile.paper_alignment || '',
+});
+
 // Paper narrower than the head prints at its own width; nothing wider than the
 // head can print outside split mode, which the caller handles.
 export const clampPrintWidthPx = (widthPx: number, headWidthPx: number | undefined): number => {

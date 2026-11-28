@@ -1,7 +1,7 @@
 import { resolveDpi, scaleItemForDpi } from '../../domain/document';
 import { buildTemplateHtml, recalcAutoFit } from '../../domain/normalization';
 import { apiJson } from '../../utils/apiClient';
-import { isPrinterProfile } from '../../domain/printer';
+import { isPrinterProfile, printerProfileUpdate } from '../../domain/printer';
 import { errorMessage } from '../errors';
 
 let printerProfileRequestId = 0;
@@ -213,13 +213,14 @@ export const createPrinterSlice = (set, get) => ({
                   speed: migratedSpeed > 0 ? migratedSpeed : profile?.speed,
                   energy: migratedEnergy > 0 ? migratedEnergy : profile?.energy,
                   feed_lines: migratedFeedLines !== 50 ? migratedFeedLines : profile?.feed_lines,
-                  paper_mode: migratedPaperMode || profile?.paper_mode
+                  paper_mode: migratedPaperMode || profile?.paper_mode,
+                  paper_alignment: manProfile?.paper_alignment || profile?.paper_alignment
                 };
 
                 profile = await apiJson(`/api/printers/${mac}/profile`, {
                   method: 'PUT',
                   headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify(profile)
+                  body: JSON.stringify(printerProfileUpdate(profile))
                 }, { validate: isPrinterProfile });
 
                 console.log(

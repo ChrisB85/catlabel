@@ -3,7 +3,7 @@ import { useStore } from '../../store';
 import { useShallow } from 'zustand/react/shallow';
 import { inputClass, labelClass } from './styles';
 import { apiJson } from '../../utils/apiClient';
-import { isPrinterProfile } from '../../domain/printer';
+import { isPrinterProfile, printerProfileUpdate } from '../../domain/printer';
 
 const profileSnapshot = profile => JSON.stringify([profile?.speed, profile?.energy, profile?.feed_lines, profile?.paper_mode || null, profile?.paper_alignment || null]);
 
@@ -88,7 +88,7 @@ export default function PrinterSettings() {
     try {
       const result = await apiJson(`/api/printers/${printer}/profile`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...profile, paper_mode: profile.paper_mode || '', paper_alignment: profile.paper_alignment || '' })
+        body: JSON.stringify(printerProfileUpdate(profile))
       }, { validate: isPrinterProfile });
       if (request.current === id) setSave({ status: 'saved', printer, snapshot: profileSnapshot(result) });
     } catch (error) {
