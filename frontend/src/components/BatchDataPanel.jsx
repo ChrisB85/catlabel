@@ -1,4 +1,5 @@
-import React, { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import LazyFeature from './LazyFeature';
+import React, { lazy, useMemo, useState } from 'react';
 import { FileSpreadsheet, Plus, Trash2 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../store';
@@ -6,7 +7,7 @@ import { extractTemplateVariables } from '../utils/batchData';
 
 const BatchPrintModal = lazy(() => import('./BatchPrintModal'));
 
-const inputClass = 'w-full bg-transparent border border-neutral-300 dark:border-neutral-700 p-2 text-sm text-neutral-900 dark:text-white focus:outline-none focus:border-blue-500 transition-colors';
+const inputClass = 'w-full bg-transparent border border-neutral-300 dark:border-neutral-700 p-2 text-sm text-neutral-900 dark:text-white focus:outline-hidden focus:border-blue-500 transition-colors';
 
 export default function BatchDataPanel() {
   const {
@@ -39,11 +40,13 @@ export default function BatchDataPanel() {
     return Array.from(new Set([...templateKeys, ...recordKeys]));
   }, [batchRecords, items, pageLayouts]);
 
-  useEffect(() => {
+  const [previousKeys, setPreviousKeys] = useState(keys);
+  if (previousKeys !== keys) {
+    setPreviousKeys(keys);
     setMatrixInputs((previous) => Object.fromEntries(
       keys.map((key) => [key, previous[key] ?? ''])
     ));
-  }, [keys]);
+  }
 
   const emptyRecord = () => Object.fromEntries(keys.map((key) => [key, '']));
   const modeButton = (buttonMode) => (
@@ -110,7 +113,7 @@ export default function BatchDataPanel() {
                         aria-label={`Row ${index + 1}, ${key}`}
                         value={record[key] || ''}
                         onChange={(event) => updateBatchRecord(index, { ...record, [key]: event.target.value })}
-                        className="w-full h-full p-2 bg-transparent focus:outline-none focus:bg-blue-50 dark:focus:bg-blue-900/20 dark:text-white transition-colors"
+                        className="w-full h-full p-2 bg-transparent focus:outline-hidden focus:bg-blue-50 dark:focus:bg-blue-900/20 dark:text-white transition-colors"
                       />
                     </td>
                   ))}
@@ -169,9 +172,7 @@ export default function BatchDataPanel() {
         </div>
       )}
 
-      <Suspense fallback={null}>
-        {showImport && <BatchPrintModal onClose={() => setShowImport(false)} />}
-      </Suspense>
+      {showImport && <LazyFeature label="batch import" onClose={() => setShowImport(false)}><BatchPrintModal onClose={() => setShowImport(false)} /></LazyFeature>}
     </div>
   );
 }

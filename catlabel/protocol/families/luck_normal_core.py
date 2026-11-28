@@ -1,19 +1,26 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Mapping
 
 from ...raster import PixelFormat, RasterBuffer
 from ..compression import compress_zlib_wbits_10
 from ..encoding import pack_line
 from ..family import ProtocolFamily
 from ..plan import ProtocolPlan
-from ..steps import ProtocolReplyExpectation, ProtocolStep
+from ..runtime import RuntimePrintControls
+from ..steps import ProtocolStep
 from ..types import ImageEncoding, ImagePipelineConfig, PaperMode
 from .base import PrintJobRequest
-
-LUCK_PRINT_QUERY_TIMEOUT_SEC = 3.0
+from .luck_transactions import (
+    NORMAL_FINALIZE_TIMEOUT_SEC,
+    density_setting,
+    finalize,
+    paper_setting,
+    speed_setting,
+    status_query,
+)
 
 
 class LuckNormalPaperMode(IntEnum):
@@ -35,6 +42,7 @@ class LuckNormalModeRecipe:
     adjust_after: int | None = None
     adjust_after_scope: str = "never"
     mark_last_scope: str = "never"
+    wait_for_paper_reply: bool = True
 
 
 @dataclass(frozen=True)
@@ -49,6 +57,11 @@ class LuckNormalCommandDialect:
 
     def set_density(self, density: int) -> bytes:
         return bytes([0x10, 0xFF, 0x10, 0x00, density & 0xFF])
+
+    def set_speed(self, speed: int) -> bytes:
+        if type(speed) is not int or not 0 <= speed <= 255:
+            raise ValueError("Luck speed must be a strict integer in 0..255")
+        return bytes([0x10, 0xFF, 0xC0, speed])
 
     def line_feed(self, dots: int) -> bytes:
         return bytes([0x1B, 0x4A, dots & 0xFF])
@@ -190,84 +203,113 @@ class LuckNormalFamilyRecipe:
     end_line_dots_200dpi: int = 80
     end_line_dots_300dpi: int = 120
     dialect: LuckNormalCommandDialect = LUCK_NORMAL_DIALECT
-    bitmap_encoder: LuckNormalBitmapEncoder = field(default_factory=LuckNormalBitmapEncoder)
-    variants: Mapping[str, "LuckNormalVariantRecipe"] = field(default_factory=dict)
+    bitmap_encoder: LuckNormalBitmapEncoder = field(
+        default_factory=LuckNormalBitmapEncoder
+    )
+    variants: Mapping[str, LuckNormalVariantRecipe] = field(default_factory=dict)
 
     def build_job(self, request: PrintJobRequest) -> ProtocolPlan:
-        steps = self.build_steps(request)
-        if self._uses_query_interleaving(request.protocol_variant):
-            return ProtocolPlan.sequence(tuple(steps))
-        return ProtocolPlan.stream(
-            b"".join(step.data for step in steps if step.include_in_payload)
-        )
+        return ProtocolPlan.sequence(tuple(self.build_steps(request)))
 
     def build_steps(self, request: PrintJobRequest) -> list[ProtocolStep]:
         recipe = self.recipe_for_mode(request.paper_mode, request.protocol_variant)
         dialect = self.dialect_for_variant(request.protocol_variant)
-        query_interleaved = self._uses_query_interleaving(request.protocol_variant)
+        variant = self._variant(request.protocol_variant)
         steps: list[ProtocolStep] = []
+        print_controls: RuntimePrintControls | None = None
+        if (
+            self.protocol_family is ProtocolFamily.LUCK_NORMAL_A4
+            and request.protocol_variant == "luckp_a41"
+            and request.runtime_capabilities is not None
+        ):
+            print_controls = request.runtime_capabilities.print_controls
         if request.density is not None:
-            steps.append(
-                self._step(
-                    "density",
-                    dialect.set_density(request.density),
-                    query=query_interleaved,
-                    expect=ProtocolReplyExpectation.OK,
+            if (
+                print_controls is not None
+                and not print_controls.density.low
+                <= request.density
+                <= print_controls.density.high
+            ):
+                raise ValueError(
+                    "Luck density must be in "
+                    f"{print_controls.density.low}..{print_controls.density.high}"
                 )
-            )
-        if query_interleaved:
-            steps.append(
-                ProtocolStep.query(
-                    "status",
-                    bytes([0x10, 0xFF, 0x40]),
-                    expect=ProtocolReplyExpectation.STATUS_ZERO,
-                    timeout_sec=LUCK_PRINT_QUERY_TIMEOUT_SEC,
-                    include_in_payload=False,
+            steps.append(density_setting(dialect.set_density(request.density)))
+        if print_controls is not None and print_controls.speed is not None:
+            if (
+                not print_controls.speed.low
+                <= request.speed
+                <= print_controls.speed.high
+            ):
+                raise ValueError(
+                    "Luck speed must be in "
+                    f"{print_controls.speed.low}..{print_controls.speed.high}"
                 )
-            )
+            steps.append(speed_setting(dialect.set_speed(request.speed)))
+        steps.append(status_query())
         if recipe.paper_mode is not None and recipe.paper_type_stage == "before_enable":
             steps.append(
-                self._step(
-                    "paper type",
+                paper_setting(
                     dialect.set_paper_type(1, int(recipe.paper_mode)),
-                    query=query_interleaved,
-                    expect=ProtocolReplyExpectation.OK,
+                    wait_for_reply=recipe.wait_for_paper_reply,
                 )
             )
         steps.append(ProtocolStep.send("enable", dialect.enable_command))
         steps.append(ProtocolStep.send("wakeup", dialect.wakeup_command))
         if recipe.paper_mode is not None and recipe.paper_type_stage == "after_wakeup":
             steps.append(
-                self._step(
-                    "paper type",
+                paper_setting(
                     dialect.set_paper_type(1, int(recipe.paper_mode)),
-                    query=query_interleaved,
-                    expect=ProtocolReplyExpectation.OK,
+                    wait_for_reply=recipe.wait_for_paper_reply,
                 )
             )
-        elif recipe.paper_mode is not None and recipe.paper_type_stage != "before_enable":
-            raise ValueError(f"Unsupported Luck normal paper type stage: {recipe.paper_type_stage}")
-        if self._should_run_scope(recipe.adjust_before_scope, request) and recipe.adjust_before is not None:
-            steps.append(ProtocolStep.send("adjust before", dialect.adjust_position_auto(recipe.adjust_before)))
+        elif (
+            recipe.paper_mode is not None and recipe.paper_type_stage != "before_enable"
+        ):
+            raise ValueError(
+                f"Unsupported Luck normal paper type stage: {recipe.paper_type_stage}"
+            )
+        if (
+            self._should_run_scope(recipe.adjust_before_scope, request)
+            and recipe.adjust_before is not None
+        ):
+            steps.append(
+                ProtocolStep.send(
+                    "adjust before", dialect.adjust_position_auto(recipe.adjust_before)
+                )
+            )
         steps.append(ProtocolStep.send("bitmap", self.bitmap_encoder.encode(request)))
-        if recipe.finish_action == "position":
-            steps.append(ProtocolStep.send("position", dialect.position_command))
-        elif recipe.finish_action == "line_feed":
-            steps.append(ProtocolStep.send("line feed", dialect.line_feed(self.end_line_dots_for_request(request))))
-        else:
-            raise ValueError(f"Unsupported Luck normal finish action: {recipe.finish_action}")
-        if self._should_run_scope(recipe.adjust_after_scope, request) and recipe.adjust_after is not None:
-            steps.append(ProtocolStep.send("adjust after", dialect.adjust_position_auto(recipe.adjust_after)))
+        if request.ends_media_page:
+            if recipe.finish_action == "position":
+                steps.append(ProtocolStep.send("position", dialect.position_command))
+            elif recipe.finish_action == "line_feed":
+                steps.append(
+                    ProtocolStep.send(
+                        "line feed",
+                        dialect.line_feed(self.end_line_dots_for_request(request)),
+                    )
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported Luck normal finish action: {recipe.finish_action}"
+                )
         if self._should_run_scope(recipe.mark_last_scope, request):
             steps.append(ProtocolStep.send("mark last", dialect.mark_last()))
-        steps.append(
-            self._step(
-                "finalize",
-                dialect.finalize_command,
-                query=query_interleaved,
-                expect=ProtocolReplyExpectation.OK_OR_AA,
+        if (
+            self._should_run_scope(recipe.adjust_after_scope, request)
+            and recipe.adjust_after is not None
+        ):
+            steps.append(
+                ProtocolStep.send(
+                    "adjust after", dialect.adjust_position_auto(recipe.adjust_after)
+                )
             )
+        timeout_sec = (
+            variant.finalize_timeout_sec
+            if variant is not None
+            else NORMAL_FINALIZE_TIMEOUT_SEC
         )
+        steps.append(finalize(dialect.finalize_command, timeout_sec=timeout_sec))
         return steps
 
     def build_advance_paper(
@@ -276,7 +318,9 @@ class LuckNormalFamilyRecipe:
         _protocol_family: ProtocolFamily,
         protocol_variant: str | None = None,
     ) -> bytes:
-        return self.dialect_for_variant(protocol_variant).line_feed(self.end_line_dots_for_dpi(dpi, protocol_variant))
+        return self.dialect_for_variant(protocol_variant).line_feed(
+            self.end_line_dots_for_dpi(dpi, protocol_variant)
+        )
 
     def build_retract_paper(
         self,
@@ -284,9 +328,13 @@ class LuckNormalFamilyRecipe:
         _protocol_family: ProtocolFamily,
         protocol_variant: str | None = None,
     ) -> bytes:
-        return self.dialect_for_variant(protocol_variant).reverse_feed(self.end_line_dots_for_dpi(dpi, protocol_variant))
+        return self.dialect_for_variant(protocol_variant).reverse_feed(
+            self.end_line_dots_for_dpi(dpi, protocol_variant)
+        )
 
-    def dialect_for_variant(self, protocol_variant: str | None) -> LuckNormalCommandDialect:
+    def dialect_for_variant(
+        self, protocol_variant: str | None
+    ) -> LuckNormalCommandDialect:
         variant = self._variant(protocol_variant)
         if variant is not None and variant.dialect is not None:
             return variant.dialect
@@ -295,7 +343,9 @@ class LuckNormalFamilyRecipe:
     def end_line_dots_for_request(self, request: PrintJobRequest) -> int:
         return self.end_line_dots_for_dpi(request.dev_dpi, request.protocol_variant)
 
-    def end_line_dots_for_dpi(self, dpi: int, protocol_variant: str | None = None) -> int:
+    def end_line_dots_for_dpi(
+        self, dpi: int, protocol_variant: str | None = None
+    ) -> int:
         variant = self._variant(protocol_variant)
         if int(dpi) == 300:
             if variant is not None and variant.end_line_dots_300dpi is not None:
@@ -305,7 +355,9 @@ class LuckNormalFamilyRecipe:
             return variant.end_line_dots_200dpi
         return self.end_line_dots_200dpi
 
-    def supported_paper_modes(self, protocol_variant: str | None = None) -> tuple[PaperMode, ...]:
+    def supported_paper_modes(
+        self, protocol_variant: str | None = None
+    ) -> tuple[PaperMode, ...]:
         return tuple(self.mode_recipes_for_variant(protocol_variant))
 
     def supported_variants(self) -> tuple[str, ...]:
@@ -321,9 +373,13 @@ class LuckNormalFamilyRecipe:
         try:
             return recipes[mode]
         except KeyError as exc:
-            raise ValueError(f"{self.protocol_family.value} does not support paper mode {mode.value}") from exc
+            raise ValueError(
+                f"{self.protocol_family.value} does not support paper mode {mode.value}"
+            ) from exc
 
-    def mode_recipes_for_variant(self, protocol_variant: str | None) -> Mapping[PaperMode, LuckNormalModeRecipe]:
+    def mode_recipes_for_variant(
+        self, protocol_variant: str | None
+    ) -> Mapping[PaperMode, LuckNormalModeRecipe]:
         variant = self._variant(protocol_variant)
         if variant is not None and variant.mode_recipes is not None:
             return variant.mode_recipes
@@ -335,28 +391,7 @@ class LuckNormalFamilyRecipe:
             return variant.default_paper_mode
         return self.default_paper_mode
 
-    def _uses_query_interleaving(self, protocol_variant: str | None) -> bool:
-        variant = self._variant(protocol_variant)
-        return bool(variant is not None and variant.query_interleaved)
-
-    @staticmethod
-    def _step(
-        label: str,
-        data: bytes,
-        *,
-        query: bool,
-        expect: ProtocolReplyExpectation,
-    ) -> ProtocolStep:
-        if query:
-            return ProtocolStep.query(
-                label,
-                data,
-                expect=expect,
-                timeout_sec=LUCK_PRINT_QUERY_TIMEOUT_SEC,
-            )
-        return ProtocolStep.send(label, data)
-
-    def _variant(self, protocol_variant: str | None) -> "LuckNormalVariantRecipe | None":
+    def _variant(self, protocol_variant: str | None) -> LuckNormalVariantRecipe | None:
         if protocol_variant in (None, ""):
             return None
         try:
@@ -386,11 +421,15 @@ class LuckNormalVariantRecipe:
     default_paper_mode: PaperMode | None = None
     end_line_dots_200dpi: int | None = None
     end_line_dots_300dpi: int | None = None
-    query_interleaved: bool = False
+    finalize_timeout_sec: float = NORMAL_FINALIZE_TIMEOUT_SEC
 
 
-LUCK_NORMAL_IMAGE_SUPPORT: Mapping[ImageEncoding, tuple[PixelFormat, ...]] = {
+LUCK_NORMAL_MONO_IMAGE_SUPPORT: Mapping[ImageEncoding, tuple[PixelFormat, ...]] = {
     ImageEncoding.LUCK_NORMAL_RAW: (PixelFormat.BW1,),
     ImageEncoding.LUCK_NORMAL_COMPRESSED: (PixelFormat.BW1,),
+}
+
+LUCK_NORMAL_IMAGE_SUPPORT: Mapping[ImageEncoding, tuple[PixelFormat, ...]] = {
+    **LUCK_NORMAL_MONO_IMAGE_SUPPORT,
     ImageEncoding.LUCK_NORMAL_GRAY: (PixelFormat.GRAY4, PixelFormat.GRAY8),
 }

@@ -2,16 +2,23 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum
+
+from .family import ProtocolStrEnum
 
 
-class ProtocolStepOperation(str, Enum):
+class ProtocolWriteChannel(ProtocolStrEnum):
+    STANDARD = "standard"
+    CONTROL = "control"
+    BULK = "bulk"
+
+
+class ProtocolStepOperation(ProtocolStrEnum):
     SEND = "send"
     QUERY = "query"
     WAIT = "wait"
 
 
-class ProtocolReplyExpectation(str, Enum):
+class ProtocolReplyExpectation(ProtocolStrEnum):
     NONE = "none"
     OK = "ok"
     STATUS_ZERO = "status_zero"
@@ -37,11 +44,24 @@ class ProtocolStep:
     reply_matcher: ProtocolReplyMatcher | None = None
     repeat_interval_sec: float | None = None
     repeat_timeout_sec: float | None = None
+    write_channel: ProtocolWriteChannel = ProtocolWriteChannel.STANDARD
+    # Existing local query/wait steps require a matching reply by default.
+    # Optional settings may reserve a response window without aborting a job.
+    reply_required: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "data", bytes(self.data))
         object.__setattr__(self, "operation", ProtocolStepOperation(self.operation))
         object.__setattr__(self, "expect", ProtocolReplyExpectation(self.expect))
+        write_channel = ProtocolWriteChannel(self.write_channel)
+        object.__setattr__(self, "write_channel", write_channel)
+        if (
+            self.operation is not ProtocolStepOperation.SEND
+            and write_channel is not ProtocolWriteChannel.STANDARD
+        ):
+            raise ValueError(
+                "Protocol query and wait steps must use the standard write channel"
+            )
         if self.timeout_sec is not None and self.timeout_sec < 0:
             raise ValueError("Protocol step timeout must be non-negative")
         if self.repeat_interval_sec is not None and self.repeat_interval_sec <= 0:
@@ -50,8 +70,14 @@ class ProtocolStep:
             raise ValueError("Protocol step repeat timeout must be non-negative")
 
     @classmethod
-    def send(cls, label: str, data: bytes) -> "ProtocolStep":
-        return cls(label=label, data=data)
+    def send(
+        cls,
+        label: str,
+        data: bytes,
+        *,
+        write_channel: ProtocolWriteChannel = ProtocolWriteChannel.STANDARD,
+    ) -> ProtocolStep:
+        return cls(label=label, data=data, write_channel=write_channel)
 
     @classmethod
     def query(
@@ -65,7 +91,8 @@ class ProtocolStep:
         reply_matcher: ProtocolReplyMatcher | None = None,
         repeat_interval_sec: float | None = None,
         repeat_timeout_sec: float | None = None,
-    ) -> "ProtocolStep":
+        reply_required: bool = True,
+    ) -> ProtocolStep:
         return cls(
             label=label,
             data=data,
@@ -76,6 +103,7 @@ class ProtocolStep:
             reply_matcher=reply_matcher,
             repeat_interval_sec=repeat_interval_sec,
             repeat_timeout_sec=repeat_timeout_sec,
+            reply_required=reply_required,
         )
 
     @classmethod
@@ -85,7 +113,8 @@ class ProtocolStep:
         *,
         reply_matcher: ProtocolReplyMatcher,
         timeout_sec: float | None = None,
-    ) -> "ProtocolStep":
+        reply_required: bool = True,
+    ) -> ProtocolStep:
         return cls(
             label=label,
             data=b"",
@@ -93,6 +122,7 @@ class ProtocolStep:
             timeout_sec=timeout_sec,
             include_in_payload=False,
             reply_matcher=reply_matcher,
+            reply_required=reply_required,
         )
 
 
@@ -112,7 +142,7 @@ def reply_matches_expectation(
             reply
             and (
                 reply.replace(b"\x00", b"").startswith(b"OK")
-                or reply.lstrip(b"\x00").startswith(b"\xAA")
+                or reply.lstrip(b"\x00").startswith(b"\xaa")
             )
         )
     raise ValueError(f"Unsupported protocol reply expectation: {expectation.value}")

@@ -1,16 +1,31 @@
 import { useEffect, useState } from 'react';
 import Konva from 'konva';
+import { applyVars } from '../domain/variables';
+import { useResourceReady } from '../rendering/useResourceReady';
+import { CodeRenderCache } from './codeCache';
 
 let barcodeModulePromise;
 let qrCodeModulePromise;
 const getBarcodeModule = () => {
-  barcodeModulePromise ||= import('bwip-js').then((module) => module.default || module);
+  barcodeModulePromise ||= import('bwip-js').then((module) => module.default || module).catch(error => { barcodeModulePromise = null; throw error; });
   return barcodeModulePromise;
 };
 const getQrCodeModule = () => {
-  qrCodeModulePromise ||= import('qrcode').then((module) => module.default || module);
+  qrCodeModulePromise ||= import('qrcode').then((module) => module.default || module).catch(error => { qrCodeModulePromise = null; throw error; });
   return qrCodeModulePromise;
 };
+
+const codeCache = new CodeRenderCache();
+const renderCode = (type, value, format, scale) => codeCache.getOrCreate(JSON.stringify([type, value, format, scale]), async () => {
+  if (type === 'barcode') {
+    const bwipjs = await getBarcodeModule();
+    const canvas = document.createElement('canvas');
+    bwipjs.toCanvas(canvas, { bcid: format, text: value, scale, includetext: false, backgroundcolor: 'FFFFFF' });
+    return canvas.toDataURL('image/png');
+  }
+  const QRCode = await getQrCodeModule();
+  return QRCode.toDataURL(value, { margin: 1, scale, color: { dark: '#000000', light: '#FFFFFF' } });
+});
 
 const IMAGE_LOAD_TIMEOUT_MS = 8_000;
 
@@ -49,29 +64,16 @@ export const processHtmlDynamicElements = async (container, width, height, isCan
       let dataUrl = null;
 
       if (type === 'barcode') {
-        const bwipjs = await getBarcodeModule();
-        const canvas = document.createElement('canvas');
-        bwipjs.toCanvas(canvas, {
-          bcid: format,
-          text: value,
-          scale: 8,
-          includetext: false,
-          backgroundcolor: 'FFFFFF'
-        });
-        dataUrl = canvas.toDataURL('image/png');
+        dataUrl = await renderCode(type, value, format, 8);
       } else if (type === 'qrcode') {
-        const QRCode = await getQrCodeModule();
-        dataUrl = await QRCode.toDataURL(value, {
-          margin: 1,
-          scale: 16,
-          color: { dark: '#000000', light: '#FFFFFF' }
-        });
+        dataUrl = await renderCode(type, value, '', 16);
       }
 
       if (dataUrl) {
         const image = await loadInjectedImage(dataUrl);
         if (isCancelled && isCancelled()) return;
 
+        if (!image) throw new Error('A generated label code could not be loaded.');
         if (image) {
           image.style.maxWidth = '100%';
           image.style.maxHeight = '100%';
@@ -82,7 +84,7 @@ export const processHtmlDynamicElements = async (container, width, height, isCan
         }
       }
     } catch (error) {
-      console.error('Failed to generate dynamic code element', error);
+      throw new Error(`A label code could not be generated: ${error.message || error}`, { cause: error });
     }
   }
 
@@ -91,20 +93,22 @@ export const processHtmlDynamicElements = async (container, width, height, isCan
   // 2. Wait for all injected images to load
   const imgEls = Array.from(container.querySelectorAll('img'));
   await Promise.all(imgEls.map((img) => {
-    if (img.complete) return Promise.resolve();
-    return new Promise((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
+    if (img.complete) {
+      if (!img.naturalWidth) return Promise.reject(new Error('An HTML label image could not be loaded.'));
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      const finish = (error) => {
         window.clearTimeout(timeoutId);
-        img.removeEventListener('load', finish);
-        img.removeEventListener('error', finish);
-        resolve();
+        img.removeEventListener('load', onLoad);
+        img.removeEventListener('error', onError);
+        if (error) reject(error); else resolve();
       };
-      const timeoutId = window.setTimeout(finish, IMAGE_LOAD_TIMEOUT_MS);
-      img.addEventListener('load', finish, { once: true });
-      img.addEventListener('error', finish, { once: true });
+      const onLoad = () => finish(null);
+      const onError = () => finish(new Error('An HTML label image could not be loaded.'));
+      const timeoutId = window.setTimeout(() => finish(new Error('An HTML label image timed out.')), IMAGE_LOAD_TIMEOUT_MS);
+      img.addEventListener('load', onLoad, { once: true });
+      img.addEventListener('error', onError, { once: true });
     });
   }));
 
@@ -186,93 +190,53 @@ export const processHtmlDynamicElements = async (container, width, height, isCan
   });
 };
 
-export const applyVars = (str, record) => {
-  if (!str) return str;
-
-  let result = String(str);
-
-  if (record) {
-    Object.keys(record).forEach((key) => {
-      const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const regex = new RegExp(`{{\\s*${escapedKey}\\s*}}`, 'g');
-      result = result.replace(regex, String(record[key] ?? ''));
-    });
-  }
-
-  const now = new Date();
-  const formatYMD = (dateObj) => {
-    const y = dateObj.getFullYear();
-    const m = String(dateObj.getMonth() + 1).padStart(2, '0');
-    const d = String(dateObj.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  };
-
-  result = result.replace(/{{\s*\$date\s*}}/g, formatYMD(now));
-  result = result.replace(/{{\s*\$time\s*}}/g, now.toTimeString().substring(0, 5));
-  result = result.replace(/{{\s*\$date([+-])(\d+)\s*}}/g, (match, op, daysStr) => {
-    const days = parseInt(daysStr, 10);
-    const nextDate = new Date(now);
-    nextDate.setDate(nextDate.getDate() + (op === '+' ? days : -days));
-    return formatYMD(nextDate);
-  });
-
-  return result;
-};
+export { applyVars };
 
 export const useCodeGenerator = (type, data, barcodeType) => {
-  const [src, setSrc] = useState(null);
+  const [result, setResult] = useState(null);
+  const hasData = data != null && String(data).length > 0;
+  const [emptyError] = useState(() => new Error('A label code has no value.'));
+  const key = JSON.stringify([type, data, barcodeType]);
+  const current = result?.key === key ? result : null;
+  useResourceReady(hasData && Boolean(current), hasData ? current?.error : emptyError);
 
   useEffect(() => {
+    const setSrc = (src, error = null) => setResult({ key, src, error });
     let cancelled = false;
 
     const generate = async () => {
-      if (!data || (type !== 'barcode' && type !== 'qrcode')) {
+      if (!hasData || (type !== 'barcode' && type !== 'qrcode')) {
         if (!cancelled) setSrc(null);
         return;
       }
 
       if (type === 'barcode') {
-        const canvas = document.createElement('canvas');
-
         try {
-          const bwipjs = await getBarcodeModule();
           let bcid = 'code128';
           if (barcodeType === 'code39') bcid = 'code39';
           if (barcodeType === 'ean13') bcid = 'ean13';
 
-          bwipjs.toCanvas(canvas, {
-            bcid,
-            text: String(data),
-            scale: 12,
-            includetext: false,
-            backgroundcolor: 'FFFFFF'
-          });
-
+          const dataUrl = await renderCode(type, String(data), bcid, 12);
           if (!cancelled) {
-            setSrc(canvas.toDataURL('image/png'));
+            setSrc(dataUrl);
           }
         } catch (error) {
           console.error('Failed to generate barcode', error);
-          if (!cancelled) setSrc(null);
+          if (!cancelled) setSrc(null, error);
         }
 
         return;
       }
 
       try {
-        const QRCode = await getQrCodeModule();
-        const dataUrl = await QRCode.toDataURL(String(data), {
-          margin: 1,
-          scale: 24,
-          color: { dark: '#000000', light: '#FFFFFF' }
-        });
+        const dataUrl = await renderCode(type, String(data), '', 24);
 
         if (!cancelled) {
           setSrc(dataUrl);
         }
       } catch (error) {
         console.error('Failed to generate QR code', error);
-        if (!cancelled) setSrc(null);
+        if (!cancelled) setSrc(null, error);
       }
     };
 
@@ -281,9 +245,9 @@ export const useCodeGenerator = (type, data, barcodeType) => {
     return () => {
       cancelled = true;
     };
-  }, [barcodeType, data, type]);
+  }, [barcodeType, data, type, key, hasData]);
 
-  return src;
+  return current?.src || null;
 };
 
 export const resolveDim = (dim, maxDim) => {

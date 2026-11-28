@@ -5,13 +5,14 @@ FROM python:3.11-slim
 ARG BUILD_FROM
 
 # Bump to build from a tag or branch other than the default.
-ARG CATLABEL_REF=master
+ARG CATLABEL_REF=sync-upstream-0.3.1
 
 # Supervisor passes the add-on version on every build; declaring it here makes
 # a version bump invalidate the clone layer, so a rebuild really refetches.
 ARG BUILD_VERSION
 
 ENV PYTHONUNBUFFERED=1 \
+    CATLABEL_HOST=0.0.0.0 \
     CATLABEL_PORT=8099 \
     CATLABEL_DATA_DIR=/data \
     CATLABEL_NO_BROWSER=1 \
@@ -27,6 +28,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* /app/.git
 
 WORKDIR /app
-RUN pip install --no-cache-dir -r requirements.txt
+# The AI assistant is optional upstream; the add-on keeps shipping it.
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-ai.txt
 
 CMD ["python", "-m", "catlabel"]

@@ -35,6 +35,8 @@ class AddonManifestTests(unittest.TestCase):
         self.assertIn("CATLABEL_DATA_DIR=/data", dockerfile)
         self.assertIn("CATLABEL_NO_BROWSER=1", dockerfile)
         self.assertIn("CATLABEL_INGRESS_ONLY=1", dockerfile)
+        # The proxy reaches the container by address, so loopback is not enough.
+        self.assertIn("CATLABEL_HOST=0.0.0.0", dockerfile)
 
 
 if __name__ == "__main__":

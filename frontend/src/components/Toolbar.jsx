@@ -1,3 +1,6 @@
+import LazyFeature from './LazyFeature';
+import FileUploadButton from './FileUploadButton';
+import useMediaImport from './useMediaImport';
 import React, { useState, useRef, useEffect } from 'react';
 import { useStore } from '../store';
 import { useShallow } from 'zustand/react/shallow';
@@ -14,9 +17,11 @@ const HtmlPickerModal = React.lazy(() => import('./HtmlPickerModal'));
 const DateToolModal = React.lazy(() => import('./DateToolModal'));
 const TemplateWizardModal = React.lazy(() => import('./TemplateWizardModal'));
 
-const ToolButton = ({ icon: Icon, label, onClick, component: Component = 'button', active = false, children, disabled = false, className = '' }) => (
+const ToolButton = ({ icon: Icon, label, onClick, accept, onFileChange, active = false, children, disabled = false, className = '' }) => {
+  const Component = accept ? FileUploadButton : 'button';
+  return (
   <Component
-    {...(Component === 'button' ? { type: 'button', disabled, 'aria-label': label } : {})}
+    {...(accept ? { label, accept, onChange: onFileChange, disabled } : { type: 'button', disabled, 'aria-label': label })}
     onClick={disabled ? undefined : onClick}
     className={`relative group p-2.5 rounded transition-colors flex items-center justify-center ${className} ${
       disabled
@@ -28,13 +33,15 @@ const ToolButton = ({ icon: Icon, label, onClick, component: Component = 'button
   >
     <Icon size={18} strokeWidth={2} />
     {children}
-    <div className="absolute top-full mt-2 left-1/2 -translate-x-1/2 bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 text-[10px] uppercase font-bold tracking-widest px-2.5 py-1.5 rounded opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 pointer-events-none transition-opacity whitespace-nowrap z-[60] shadow-md">
+    <div className="absolute top-full mt-2 left-1/2 -translate-x-1/2 bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 text-[10px] uppercase font-bold tracking-widest px-2.5 py-1.5 rounded-sm opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 pointer-events-none transition-opacity whitespace-nowrap z-60 shadow-md">
       {label}
     </div>
   </Component>
 );
+};
 
 export default function Toolbar() {
+  const mediaImport = useMediaImport();
   const {
     addItem,
     clearCanvas,
@@ -175,79 +182,6 @@ export default function Toolbar() {
     setShowShapeDropdown(false);
   };
 
-  const handleAddImage = (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const img = new window.Image();
-      img.src = ev.target.result;
-      img.onload = () => {
-        const ratio = img.width / img.height;
-        const targetWidth = Math.min(img.width, canvasWidth);
-        const targetHeight = targetWidth / ratio;
-        addItem({
-          id: Date.now().toString(),
-          type: 'image',
-          src: ev.target.result,
-          x: 0,
-          y: 0,
-          width: targetWidth,
-          height: targetHeight
-        });
-      };
-    };
-    reader.readAsDataURL(file);
-    e.target.value = null;
-  };
-
-  const handleAddPdf = async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-
-    const formData = new FormData();
-    formData.append('file', file);
-
-    try {
-      const res = await apiFetch('/api/pdf/convert', {
-        method: 'POST',
-        body: formData
-      });
-      const data = await res.json();
-
-      let currentY = 0;
-      for (let i = 0; i < data.images.length; i++) {
-        const b64 = data.images[i];
-        await new Promise((resolve) => {
-          const img = new window.Image();
-          img.src = b64;
-          img.onload = () => {
-            const ratio = img.width / img.height;
-            const targetWidth = Math.min(img.width, useStore.getState().canvasWidth);
-            const targetHeight = targetWidth / ratio;
-            useStore.getState().addItem({
-              id: Date.now().toString() + '-' + i,
-              type: 'image',
-              src: b64,
-              x: 0,
-              y: currentY,
-              width: targetWidth,
-              height: targetHeight
-            });
-            currentY += targetHeight + 10;
-            resolve();
-          };
-        });
-      }
-    } catch (err) {
-      console.error(err);
-      alert('Failed to process PDF file.');
-    }
-
-    e.target.value = null;
-  };
-
   return (
     <div className="bg-white dark:bg-neutral-950 border-b border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-center px-4 py-2 gap-x-3 sm:gap-x-6 gap-y-2 shrink-0 z-20 min-h-[56px]">
 
@@ -265,9 +199,7 @@ export default function Toolbar() {
       {/* Group: Visuals */}
       <div className="flex items-center gap-1">
         <ToolButton icon={Smile} label="Icon Only" onClick={() => setShowIconPicker(true)} />
-        <ToolButton component="label" icon={ImageIcon} label="Upload Image">
-          <input type="file" accept="image/*" className="hidden" onClick={(e) => e.target.value = null} onChange={handleAddImage} />
-        </ToolButton>
+        <ToolButton icon={ImageIcon} label="Upload Image" accept="image/*" disabled={mediaImport.busy} onFileChange={mediaImport.importImage} />
 
         <div className="relative flex items-center" ref={shapeDropdownRef}>
           <ToolButton
@@ -328,9 +260,7 @@ export default function Toolbar() {
         />
         <div className="w-px h-4 bg-neutral-200 dark:bg-neutral-800 mx-1" />
         <ToolButton icon={Code} label="Custom HTML" onClick={() => setShowHtmlPicker(true)} />
-        <ToolButton component="label" icon={FileText} label="Import PDF">
-          <input type="file" accept="application/pdf" className="hidden" onClick={(e) => e.target.value = null} onChange={handleAddPdf} />
-        </ToolButton>
+        <ToolButton icon={FileText} label="Import PDF" accept="application/pdf" disabled={mediaImport.busy} onFileChange={mediaImport.importPdf} />
 
         {/* Generate / Smart Wizards Button - Now integrated smoothly */}
         <div className="relative flex items-center" ref={dropdownRef}>
@@ -388,13 +318,16 @@ export default function Toolbar() {
         <ToolButton icon={PanelRight} label="Toggle properties panel" onClick={toggleProperties} />
       </div>
 
+      {(mediaImport.message || mediaImport.error) && <div className="basis-full flex items-center justify-center gap-3 text-sm">
+        {mediaImport.error ? <p role="alert" className="text-red-800 dark:text-red-300">{mediaImport.error}</p> : <p role="status">{mediaImport.message}</p>}
+        {mediaImport.busy && <button type="button" className="min-h-11 px-3 underline" onClick={mediaImport.cancel}>Cancel import</button>}
+      </div>}
+
       {/* Modals */}
-      <React.Suspense fallback={null}>
-        {showIconPicker && <IconPicker onClose={() => setShowIconPicker(false)} onSelect={handleAddIcon} />}
-        {showHtmlPicker && <HtmlPickerModal onClose={() => setShowHtmlPicker(false)} onSelect={handleAddHtml} />}
-        {showDateModal && <DateToolModal onClose={() => setShowDateModal(false)} />}
-        {selectedWizard && <TemplateWizardModal template={selectedWizard} onClose={() => setSelectedWizard(null)} />}
-      </React.Suspense>
+        {showIconPicker && <LazyFeature label="icon picker" onClose={() => setShowIconPicker(false)}><IconPicker onClose={() => setShowIconPicker(false)} onSelect={handleAddIcon} /></LazyFeature>}
+        {showHtmlPicker && <LazyFeature label="HTML templates" onClose={() => setShowHtmlPicker(false)}><HtmlPickerModal onClose={() => setShowHtmlPicker(false)} onSelect={handleAddHtml} /></LazyFeature>}
+        {showDateModal && <LazyFeature label="date tool" onClose={() => setShowDateModal(false)}><DateToolModal onClose={() => setShowDateModal(false)} /></LazyFeature>}
+        {selectedWizard && <LazyFeature label="template wizard" onClose={() => setSelectedWizard(null)}><TemplateWizardModal template={selectedWizard} onClose={() => setSelectedWizard(null)} /></LazyFeature>}
     </div>
   );
 }

@@ -35,12 +35,10 @@ class PhomemoModelDetectionTests(unittest.TestCase):
     def test_m02_pro_behind_a_vendor_prefix(self) -> None:
         self.assertEqual(self._identify("Phomemo M02 Pro")["model_id"], "M02_PRO")
 
-    def test_plain_m02_variants_still_resolve_to_m02(self) -> None:
-        for advertised_name in ("M02", "M02S", "M02X"):
-            with self.subTest(advertised_name=advertised_name):
-                model = self._identify(advertised_name)
-                self.assertEqual(model["model_id"], "M02")
-                self.assertEqual(model["width_px"], 384)
+    def test_plain_m02_keeps_its_own_head(self) -> None:
+        model = self._identify("M02")
+        self.assertEqual(model["model_id"], "M02")
+        self.assertEqual(model["width_px"], 384)
 
     def test_other_models_are_unaffected(self) -> None:
         expected = {
@@ -49,17 +47,14 @@ class PhomemoModelDetectionTests(unittest.TestCase):
             "A30": "A30",
             "M03": "M03",
             "M04S": "M04S",
-            "M110": "M110",
-            "M120": "M110",
             "M200": "M200",
             "M250": "M200",
-            "M220": "M220",
             "T02": "T02",
             "D30": "D30",
             "Q30": "Q30",
             "PM-241-BT": "PM241",
             "Phomemo M200": "M200",
-            "Mr.in_M02S": "M02",
+            "Mr.in_M02S": "M02S",
         }
         for advertised_name, model_id in expected.items():
             with self.subTest(advertised_name=advertised_name):

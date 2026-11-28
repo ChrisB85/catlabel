@@ -1,40 +1,53 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import socket
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Optional, Tuple
+from contextlib import suppress
 
+from ... import reporting
+from ...core.async_operations import optional_bytes
 from .adapters import _get_ble_adapter, _get_classic_adapter
+from .classic_receive import ClassicReceiveHub
 from .constants import IS_MACOS, IS_WINDOWS, RFCOMM_CHANNELS
 from .types import DeviceInfo, DeviceTransport, ScanFailure, SocketLike
-from ... import reporting
 
 _MACOS_FALLBACK_COOLDOWN_SEC = 0.35
 _MACOS_BLE_REFRESH_TIMEOUT_SEC = 3.0
+_STANDARD_WRITE_TIMEOUT_SEC = 8.0
 
 
 class SppBackend:
     def __init__(self, reporter: reporting.Reporter = reporting.DUMMY_REPORTER) -> None:
-        self._sock: Optional[SocketLike] = None
+        self._sock: SocketLike | None = None
         self._lock = threading.Lock()
-        # WinRT and Bleak both retain event-loop/native state for the lifetime
-        # of a connection. The default asyncio executor may run consecutive
-        # operations on different threads, which is unsafe for those objects
-        # on Windows. Keep every operation for this backend on one worker.
+        # Bleak's private loop is pumped by this worker. Native Classic wrappers
+        # marshal I/O to their own SDK owners, while this worker serializes
+        # commands and owns connection selection and teardown.
         self._executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="catlabel-bluetooth",
         )
         self._connected = False
-        self._channel: Optional[int] = None
-        self._transport: Optional[DeviceTransport] = None
+        self._channel: int | None = None
+        self._transport: DeviceTransport | None = None
+        self._classic_receive: ClassicReceiveHub | None = None
+        self._notify_callback: Callable[[bytes], None] | None = None
+        self._before_write_callback: Callable[[int, float], None] | None = None
+        self._notify_callback_lock = threading.Lock()
+        self._flow_resume_event = threading.Event()
+        self._flow_resume_event.set()
+        self._flow_controlled_standard_write = False
+        self._flow_resume_timeout_s: float | None = None
+        self._disconnect_requested = threading.Event()
         self._reporter = reporter
 
     @staticmethod
-    async def scan(timeout: float = 5.0) -> List[DeviceInfo]:
+    async def scan(timeout: float = 5.0) -> list[DeviceInfo]:
         devices, _failures = await SppBackend.scan_with_failures(timeout=timeout)
         return devices
 
@@ -43,7 +56,7 @@ class SppBackend:
         timeout: float = 5.0,
         include_classic: bool = True,
         include_ble: bool = True,
-    ) -> Tuple[List[DeviceInfo], List[ScanFailure]]:
+    ) -> tuple[list[DeviceInfo], list[ScanFailure]]:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             None,
@@ -56,7 +69,7 @@ class SppBackend:
     async def connect(
         self,
         device: DeviceInfo,
-        pairing_hint: Optional[bool] = None,
+        pairing_hint: bool | None = None,
     ) -> None:
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(
@@ -68,8 +81,8 @@ class SppBackend:
 
     async def connect_attempts(
         self,
-        attempts: List[DeviceInfo],
-        pairing_hint: Optional[bool] = None,
+        attempts: list[DeviceInfo],
+        pairing_hint: bool | None = None,
     ) -> None:
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(
@@ -82,14 +95,94 @@ class SppBackend:
     def is_connected(self) -> bool:
         return self._connected
 
-    def register_notify_callback(self, callback) -> None:
+    def register_notify_callback(
+        self,
+        callback: Callable[[bytes], None] | None,
+    ) -> None:
         """Allows a vendor client to intercept raw incoming packets."""
-        if hasattr(self._sock, "register_notify_callback"):
-            self._sock.register_notify_callback(callback)
+        sock = self._sock
+        if (
+            self._connected
+            and self._transport is DeviceTransport.CLASSIC
+            and self._classic_receive is not None
+        ):
+            with self._notify_callback_lock:
+                self._notify_callback = callback
+            self._classic_receive.set_listener(self._dispatch_classic_notification)
+            return
+        if sock is not None:
+            register_callback = getattr(sock, "register_notify_callback", None)
+            if callable(register_callback):
+                register_callback(callback)
+
+    def register_before_write_callback(
+        self, callback: Callable[[int, float], None] | None
+    ) -> None:
+        """Validate a Classic standard chunk immediately before writing it."""
+        with self._notify_callback_lock:
+            self._before_write_callback = callback
+
+    def _dispatch_classic_notification(self, payload: bytes) -> None:
+        with self._notify_callback_lock:
+            callback = self._notify_callback
+        if callback is not None:
+            callback(payload)
+
+    def set_flow_paused(self, paused: bool, *, payload: bytes = b"") -> None:
+        if self._transport is not DeviceTransport.CLASSIC:
+            return
+        was_resumed = self._flow_resume_event.is_set()
+        if paused:
+            self._flow_resume_event.clear()
+            changed = was_resumed
+        else:
+            self._flow_resume_event.set()
+            changed = not was_resumed
+        if changed:
+            state = "paused" if paused else "resumed"
+            self._reporter.debug(
+                short="Bluetooth",
+                detail=f"Classic standard writes {state} by flow control",
+            )
+
+    def can_attach_runtime_controller(self) -> bool:
+        sock = self._sock
+        return bool(
+            self._connected
+            and sock is not None
+            and callable(getattr(sock, "attach_runtime_controller", None))
+        )
+
+    def can_receive_passively(self) -> bool:
+        return bool(
+            self._connected
+            and self._transport is DeviceTransport.CLASSIC
+            and self._classic_receive is not None
+        )
 
     async def disconnect(self) -> None:
+        self._connected = False
+        self._disconnect_requested.set()
+        self._flow_resume_event.set()
+        stop_error: BaseException | None = None
+        hub = self._classic_receive
+        if hub is not None:
+            try:
+                await asyncio.to_thread(hub.stop)
+            except BaseException as exc:
+                stop_error = exc
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(self._executor, self._disconnect_blocking)
+        close_error: BaseException | None = None
+        try:
+            await loop.run_in_executor(self._executor, self._disconnect_blocking)
+        except BaseException as exc:
+            close_error = exc
+        if stop_error is not None:
+            if close_error is not None:
+                raise stop_error from close_error
+            raise stop_error
+        if close_error is not None:
+            raise close_error
 
     async def attach_runtime_controller(
         self,
@@ -207,7 +300,7 @@ class SppBackend:
         data: bytes,
         chunk_size: int,
         delay_ms: int = 0,
-        interval_ms: Optional[int] = None,
+        interval_ms: int | None = None,
     ) -> None:
         if interval_ms is not None and not delay_ms:
             delay_ms = interval_ms
@@ -222,14 +315,29 @@ class SppBackend:
 
     def _connect_attempts_blocking(
         self,
-        attempts: List[DeviceInfo],
-        pairing_hint: Optional[bool],
+        attempts: list[DeviceInfo],
+        pairing_hint: bool | None,
     ) -> None:
         if self._connected:
-            self._reporter.debug(short="Bluetooth", detail="Bluetooth connect skipped: already connected")
+            self._reporter.debug(
+                short="Bluetooth", detail="Bluetooth connect skipped: already connected"
+            )
             return
         if not attempts:
-            raise RuntimeError("Bluetooth connection failed (no transport attempts provided)")
+            raise RuntimeError(
+                "Bluetooth connection failed (no transport attempts provided)"
+            )
+        # A failed native/BLE close still owns its resources. Retry cleanup
+        # before considering any replacement socket or fallback transport.
+        if self._sock is not None or self._classic_receive is not None:
+            self._disconnect_blocking()
+        self._disconnect_requested.clear()
+        self._flow_resume_event.set()
+        self._flow_controlled_standard_write = False
+        self._flow_resume_timeout_s = None
+        self._classic_receive = None
+        with self._notify_callback_lock:
+            self._notify_callback = None
         unique_attempts = _unique_attempts(attempts)
         self._reporter.debug(
             short="Bluetooth",
@@ -241,7 +349,7 @@ class SppBackend:
                 )
             ),
         )
-        errors: List[Tuple[DeviceInfo, Exception]] = []
+        errors: list[tuple[DeviceInfo, Exception]] = []
 
         for index, candidate in enumerate(unique_attempts):
             if (
@@ -250,7 +358,9 @@ class SppBackend:
                 and candidate.transport == DeviceTransport.BLE
                 and unique_attempts[index - 1].transport == DeviceTransport.CLASSIC
             ):
-                refreshed = _refresh_ble_attempt_macos_workaround(candidate, self._reporter)
+                refreshed = _refresh_ble_attempt_macos_workaround(
+                    candidate, self._reporter
+                )
                 if refreshed.address != candidate.address:
                     self._reporter.debug(
                         short="Bluetooth",
@@ -279,6 +389,8 @@ class SppBackend:
                 )
                 return
             except Exception as exc:
+                if self._sock is not None or self._classic_receive is not None:
+                    raise
                 errors.append((candidate, exc))
                 self._reporter.debug(
                     short="Bluetooth",
@@ -289,7 +401,11 @@ class SppBackend:
                 )
                 if index < len(unique_attempts) - 1:
                     next_transport = unique_attempts[index + 1].transport
-                    if IS_MACOS and candidate.transport == DeviceTransport.CLASSIC and next_transport == DeviceTransport.BLE:
+                    if (
+                        IS_MACOS
+                        and candidate.transport == DeviceTransport.CLASSIC
+                        and next_transport == DeviceTransport.BLE
+                    ):
                         self._reporter.debug(
                             short="Bluetooth",
                             detail=(
@@ -318,7 +434,9 @@ class SppBackend:
         detail = "; ".join(parts)
         raise RuntimeError(f"Bluetooth connection failed ({detail})")
 
-    def _connect_with_device(self, device: DeviceInfo, pairing_hint: Optional[bool]) -> None:
+    def _connect_with_device(
+        self, device: DeviceInfo, pairing_hint: bool | None
+    ) -> None:
         self._reporter.debug(
             short="Bluetooth",
             detail=(
@@ -328,16 +446,23 @@ class SppBackend:
         )
         adapter = _select_adapter(device.transport)
         if adapter is None:
-            raise RuntimeError(f"{device.transport.value} Bluetooth is not supported on this platform")
+            raise RuntimeError(
+                f"{device.transport.value} Bluetooth is not supported on this platform"
+            )
         pair_error = None
         try:
             if pairing_hint and IS_WINDOWS:
                 self._reporter.status(reporting.STATUS_PAIRING_CONFIRM)
             adapter.ensure_paired(device.address, pairing_hint)
-            self._reporter.debug(short="Bluetooth", detail=f"Pairing check done for {device.address}")
+            self._reporter.debug(
+                short="Bluetooth", detail=f"Pairing check done for {device.address}"
+            )
         except Exception as exc:
             pair_error = exc
-            self._reporter.debug(short="Bluetooth", detail=f"Pairing check failed for {device.address}: {exc}")
+            self._reporter.debug(
+                short="Bluetooth",
+                detail=f"Pairing check failed for {device.address}: {exc}",
+            )
         channels = _resolve_rfcomm_channels(adapter, device.address)
         self._reporter.debug(
             short="Bluetooth",
@@ -346,25 +471,63 @@ class SppBackend:
         last_error = None
         for channel in channels:
             sock = None
+            hub: ClassicReceiveHub | None = None
             try:
                 self._reporter.debug(
                     short="Bluetooth",
                     detail=f"Trying RFCOMM channel {channel} for {device.address}",
                 )
-                socket_options = {
-                    "reporter": self._reporter,
-                }
-                if device.transport is DeviceTransport.BLE:
-                    socket_options["ble_profile"] = device.ble_profile
-                sock = adapter.create_socket(pairing_hint, **socket_options)
+                sock = adapter.create_socket(
+                    pairing_hint,
+                    ble_profile=(
+                        device.ble_profile
+                        if device.transport is DeviceTransport.BLE
+                        else None
+                    ),
+                    reporter=self._reporter,
+                )
+                # Own the candidate before connect: partially opened resources
+                # must remain reachable when native cleanup fails.
+                self._sock = sock
+                self._transport = device.transport
+                self._disconnect_requested.clear()
                 set_timeout = getattr(sock, "settimeout", None)
                 if callable(set_timeout):
-                    set_timeout(8)
+                    set_timeout(_STANDARD_WRITE_TIMEOUT_SEC)
                 sock.connect((device.address, channel))
+                profile = device.ble_profile
+                flow_controlled = bool(
+                    device.transport is DeviceTransport.CLASSIC
+                    and profile is not None
+                    and profile.flow_controlled_standard_write
+                )
+                flow_timeout: float | None = None
+                if flow_controlled and profile is not None:
+                    flow_timeout = profile.flow_resume_timeout_s
+                    if flow_timeout is None:
+                        flow_timeout = 1.0
+                    if not math.isfinite(flow_timeout) or flow_timeout < 0:
+                        raise ValueError(
+                            "Classic flow-resume timeout must be finite and non-negative"
+                        )
+                if (
+                    device.transport is DeviceTransport.CLASSIC
+                    and ClassicReceiveHub.supports(sock)
+                ):
+                    hub = ClassicReceiveHub(
+                        sock,
+                        listener=self._dispatch_classic_notification,
+                    )
+                    self._classic_receive = hub
+                    hub.start()
+                    hub.ensure_healthy()
                 self._sock = sock
+                self._classic_receive = hub
                 self._connected = True
                 self._channel = channel
                 self._transport = device.transport
+                self._flow_controlled_standard_write = flow_controlled
+                self._flow_resume_timeout_s = flow_timeout
                 self._reporter.debug(
                     short="Bluetooth",
                     detail=(
@@ -379,7 +542,10 @@ class SppBackend:
                     short="Bluetooth",
                     detail=f"RFCOMM channel {channel} failed for {device.address}: {exc}",
                 )
-                _safe_close(sock)
+                try:
+                    self._disconnect_blocking()
+                except Exception as cleanup_error:
+                    raise exc from cleanup_error
         if last_error and _is_timeout_error(last_error):
             if pair_error:
                 raise RuntimeError(
@@ -397,19 +563,46 @@ class SppBackend:
             detail += f", last error: {last_error}"
         raise RuntimeError("Bluetooth connection failed (" + detail + ")")
 
+    def _clear_connection_state(self) -> None:
+        self._sock = None
+        self._connected = False
+        self._channel = None
+        self._transport = None
+        self._classic_receive = None
+        with self._notify_callback_lock:
+            self._notify_callback = None
+            self._before_write_callback = None
+        self._flow_controlled_standard_write = False
+        self._flow_resume_timeout_s = None
+        self._flow_resume_event.set()
+
     def _disconnect_blocking(self) -> None:
-        if not self._sock:
-            self._connected = False
-            self._channel = None
-            self._transport = None
-            return
-        try:
-            self._sock.close()
-        finally:
-            self._sock = None
-            self._connected = False
-            self._channel = None
-            self._transport = None
+        self._connected = False
+        self._disconnect_requested.set()
+        self._flow_resume_event.set()
+        hub = self._classic_receive
+        sock = self._sock
+        errors: list[BaseException] = []
+        if hub is not None:
+            try:
+                hub.stop()
+            except BaseException as exc:
+                errors.append(exc)
+            else:
+                self._classic_receive = None
+        if sock is not None:
+            try:
+                sock.close()
+            except BaseException as exc:
+                errors.append(exc)
+            else:
+                self._sock = None
+        if self._classic_receive is None and self._sock is None:
+            self._clear_connection_state()
+        if len(errors) > 1:
+            raise errors[0] from errors[1]
+        if errors:
+            raise errors[0]
 
     def _attach_runtime_controller_blocking(
         self,
@@ -433,7 +626,11 @@ class SppBackend:
         return True
 
     def _can_send_bulk_payload_blocking(self) -> bool:
-        if not self._sock or not self._connected or self._transport != DeviceTransport.BLE:
+        if (
+            not self._sock
+            or not self._connected
+            or self._transport != DeviceTransport.BLE
+        ):
             return False
         checker = getattr(self._sock, "can_send_bulk_payload", None)
         if callable(checker):
@@ -446,16 +643,29 @@ class SppBackend:
         if self._transport == DeviceTransport.BLE:
             checker = getattr(self._sock, "can_query_control_packet", None)
             return bool(checker()) if callable(checker) else False
+        if (
+            self._transport is DeviceTransport.CLASSIC
+            and self._classic_receive is not None
+        ):
+            return True
         return callable(getattr(self._sock, "recv", None))
 
     def _can_wait_for_notification_blocking(self) -> bool:
-        if not self._sock or not self._connected or self._transport != DeviceTransport.BLE:
+        if not self._sock or not self._connected:
+            return False
+        if self._transport is DeviceTransport.CLASSIC:
+            return self._classic_receive is not None
+        if self._transport != DeviceTransport.BLE:
             return False
         checker = getattr(self._sock, "can_wait_for_notification", None)
         return bool(checker()) if callable(checker) else False
 
     def _can_send_control_packet_wait_notification_blocking(self) -> bool:
-        if not self._sock or not self._connected or self._transport != DeviceTransport.BLE:
+        if not self._sock or not self._connected:
+            return False
+        if self._transport is DeviceTransport.CLASSIC:
+            return self._classic_receive is not None
+        if self._transport != DeviceTransport.BLE:
             return False
         checker = getattr(
             self._sock,
@@ -464,6 +674,37 @@ class SppBackend:
         )
         return bool(checker()) if callable(checker) else False
 
+    def _ensure_classic_ready_for_io(self) -> SocketLike:
+        if self._transport is not DeviceTransport.CLASSIC:
+            raise RuntimeError("Classic Bluetooth is not connected")
+        if self._disconnect_requested.is_set():
+            raise RuntimeError("Bluetooth disconnect requested")
+        sock = self._sock
+        if sock is None or not self._connected:
+            raise RuntimeError("Not connected to a Bluetooth device")
+        hub = self._classic_receive
+        if hub is not None:
+            hub.ensure_healthy()
+        elif isinstance(sock, socket.socket):
+            raise RuntimeError("Classic receive hub unavailable")
+        return sock
+
+    def _wait_for_classic_standard_flow(self) -> None:
+        if not self._flow_controlled_standard_write:
+            return
+        timeout = self._flow_resume_timeout_s
+        if timeout is None:
+            timeout = 1.0
+        deadline = time.monotonic() + timeout
+        while not self._flow_resume_event.is_set():
+            self._ensure_classic_ready_for_io()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._ensure_classic_ready_for_io()
+                raise TimeoutError("Classic flow-control resume timed out")
+            self._flow_resume_event.wait(timeout=min(remaining, 0.05))
+        self._ensure_classic_ready_for_io()
+
     def _send_control_packet_blocking(self, packet: bytes, timeout: float) -> bool:
         if not self._sock or not self._connected:
             return False
@@ -471,10 +712,15 @@ class SppBackend:
             sender = getattr(self._sock, "send_control_packet", None)
             return bool(sender(packet, timeout=timeout)) if callable(sender) else False
         with self._lock:
-            return _send_control_packet(self._sock, packet, timeout=timeout)
+            sock = self._ensure_classic_ready_for_io()
+            return _send_control_packet(sock, packet, timeout=timeout)
 
     def _send_bulk_payload_blocking(self, data: bytes, timeout: float) -> bool:
-        if not self._sock or not self._connected or self._transport != DeviceTransport.BLE:
+        if (
+            not self._sock
+            or not self._connected
+            or self._transport != DeviceTransport.BLE
+        ):
             return False
         sender = getattr(self._sock, "send_bulk_payload", None)
         if not callable(sender):
@@ -495,11 +741,35 @@ class SppBackend:
             if not callable(query):
                 return None
             if reply_complete is None:
-                return query(packet, timeout=timeout)
-            return query(packet, timeout=timeout, reply_complete=reply_complete)
+                result = query(packet, timeout=timeout)
+            else:
+                result = query(
+                    packet,
+                    timeout=timeout,
+                    reply_complete=reply_complete,
+                )
+            return optional_bytes(result, operation="query_control_packet")
+        if (
+            self._transport is DeviceTransport.CLASSIC
+            and self._classic_receive is not None
+        ):
+            hub = self._classic_receive
+            if hub is None:
+                raise RuntimeError("Classic receive hub unavailable")
+            hub.ensure_healthy()
+            waiter = hub.register_waiter(hub.mark(), reply_complete)
+            try:
+                with self._lock:
+                    sock = self._ensure_classic_ready_for_io()
+                    _send_all(sock, packet)
+                return hub.wait(waiter, timeout=timeout)
+            finally:
+                with suppress(Exception):
+                    hub.cancel_waiter(waiter)
         with self._lock:
+            sock = self._ensure_classic_ready_for_io()
             return _query_control_packet(
-                self._sock,
+                sock,
                 packet,
                 timeout=timeout,
                 reply_complete=reply_complete,
@@ -512,16 +782,40 @@ class SppBackend:
         timeout: float,
         required: bool,
     ) -> bytes | None:
-        if not self._sock or not self._connected or self._transport != DeviceTransport.BLE:
+        if not self._sock or not self._connected:
             if required:
-                raise RuntimeError("BLE notification wait unavailable")
+                raise RuntimeError("Bluetooth notification wait unavailable")
+            return None
+        if self._transport is DeviceTransport.CLASSIC:
+            hub = self._classic_receive
+            if hub is None:
+                if required:
+                    raise RuntimeError("Classic receive wait unavailable")
+                return None
+            hub.ensure_healthy()
+            waiter = hub.register_passive_waiter(match)
+            try:
+                hub.wait(waiter, timeout=timeout, claim_passive=True)
+                result = waiter.result
+                if result is None and required:
+                    raise TimeoutError(
+                        f"Timed out waiting for Classic notification: {label}"
+                    )
+                return result
+            finally:
+                with suppress(Exception):
+                    hub.cancel_waiter(waiter)
+        if self._transport != DeviceTransport.BLE:
+            if required:
+                raise RuntimeError("Bluetooth notification wait unavailable")
             return None
         waiter = getattr(self._sock, "wait_for_notification", None)
         if not callable(waiter):
             if required:
                 raise RuntimeError("BLE notification wait unavailable")
             return None
-        return waiter(label, match, timeout=timeout, required=required)
+        result = waiter(label, match, timeout=timeout, required=required)
+        return optional_bytes(result, operation="wait_for_notification")
 
     def _send_control_packet_wait_notification_blocking(
         self,
@@ -531,9 +825,35 @@ class SppBackend:
         timeout: float,
         required: bool,
     ) -> bytes | None:
-        if not self._sock or not self._connected or self._transport != DeviceTransport.BLE:
+        if not self._sock or not self._connected:
             if required:
-                raise RuntimeError("BLE notification query unavailable")
+                raise RuntimeError("Bluetooth notification query unavailable")
+            return None
+        if self._transport is DeviceTransport.CLASSIC:
+            hub = self._classic_receive
+            if hub is None:
+                if required:
+                    raise RuntimeError("Classic receive notification query unavailable")
+                return None
+            hub.ensure_healthy()
+            waiter = hub.register_waiter(hub.mark(), match)
+            try:
+                with self._lock:
+                    sock = self._ensure_classic_ready_for_io()
+                    _send_all(sock, packet)
+                hub.wait(waiter, timeout=timeout)
+                result = waiter.result
+                if result is None and required:
+                    raise TimeoutError(
+                        f"Timed out waiting for Classic notification: {label}"
+                    )
+                return result
+            finally:
+                with suppress(Exception):
+                    hub.cancel_waiter(waiter)
+        if self._transport != DeviceTransport.BLE:
+            if required:
+                raise RuntimeError("Bluetooth notification query unavailable")
             return None
         sender = getattr(self._sock, "send_control_packet_wait_notification", None)
         if not callable(sender):
@@ -541,20 +861,21 @@ class SppBackend:
                 raise RuntimeError("BLE notification query unavailable")
             return None
         with self._lock:
-            return sender(
+            result = sender(
                 packet,
                 label=label,
                 match=match,
                 timeout=timeout,
                 required=required,
             )
+        return optional_bytes(result, operation="send_control_packet_wait_notification")
 
     def _write_blocking(
         self,
         data: bytes,
         chunk_size: int,
         delay_ms: int,
-        interval_ms: Optional[int] = None,
+        interval_ms: int | None = None,
     ) -> None:
         if interval_ms is not None and not delay_ms:
             delay_ms = interval_ms
@@ -581,9 +902,26 @@ class SppBackend:
 
         offset = 0
         while offset < len(data):
+            self._ensure_classic_ready_for_io()
+            self._wait_for_classic_standard_flow()
             chunk = data[offset : offset + effective_chunk_size]
             with self._lock:
-                _send_all(self._sock, chunk)
+                sock = self._ensure_classic_ready_for_io()
+                with self._notify_callback_lock:
+                    before_write = self._before_write_callback
+                if before_write is not None:
+                    get_timeout = getattr(sock, "gettimeout", None)
+                    current_timeout = get_timeout() if callable(get_timeout) else None
+                    budget = (
+                        float(current_timeout)
+                        if isinstance(current_timeout, (int, float))
+                        and math.isfinite(current_timeout)
+                        and current_timeout > 0
+                        else _STANDARD_WRITE_TIMEOUT_SEC
+                    )
+                    before_write(len(chunk), budget)
+                self._ensure_classic_ready_for_io()
+                _send_all(sock, chunk)
             offset += len(chunk)
             if effective_delay:
                 time.sleep(effective_delay)
@@ -593,12 +931,12 @@ def _scan_blocking(
     timeout: float,
     include_classic: bool,
     include_ble: bool,
-) -> Tuple[List[DeviceInfo], List[ScanFailure]]:
-    classic_devices: List[DeviceInfo] = []
-    ble_devices: List[DeviceInfo] = []
-    failures: List[ScanFailure] = []
-    classic_failure: Optional[Exception] = None
-    ble_failure: Optional[Exception] = None
+) -> tuple[list[DeviceInfo], list[ScanFailure]]:
+    classic_devices: list[DeviceInfo] = []
+    ble_devices: list[DeviceInfo] = []
+    failures: list[ScanFailure] = []
+    classic_failure: Exception | None = None
+    ble_failure: Exception | None = None
     attempts = 0
     if include_classic:
         attempts += 1
@@ -640,8 +978,8 @@ def _select_adapter(transport: DeviceTransport):
     return _get_classic_adapter()
 
 
-def _unique_attempts(attempts: List[DeviceInfo]) -> List[DeviceInfo]:
-    unique: List[DeviceInfo] = []
+def _unique_attempts(attempts: list[DeviceInfo]) -> list[DeviceInfo]:
+    unique: list[DeviceInfo] = []
     seen = set()
     for device in attempts:
         key = (
@@ -653,15 +991,6 @@ def _unique_attempts(attempts: List[DeviceInfo]) -> List[DeviceInfo]:
         seen.add(key)
         unique.append(device)
     return unique
-
-
-def _safe_close(sock: Optional[SocketLike]) -> None:
-    if not sock:
-        return
-    try:
-        sock.close()
-    except Exception:
-        pass
 
 
 def _send_all(sock: SocketLike, data: bytes) -> None:
@@ -678,8 +1007,9 @@ def _send_all(sock: SocketLike, data: bytes) -> None:
         raise RuntimeError("Bluetooth socket does not support send")
     offset = 0
     while offset < len(data):
+        remaining = len(data) - offset
         sent = send(data[offset:])
-        if not sent:
+        if not isinstance(sent, int) or sent <= 0 or sent > remaining:
             raise RuntimeError("Bluetooth send failed")
         offset += sent
 
@@ -716,6 +1046,8 @@ def _recv_until_match_or_timeout(
                 if _is_timeout_error(exc):
                     break
                 raise
+            if not isinstance(chunk, bytes):
+                raise TypeError("Bluetooth recv returned an invalid byte response.")
             if not chunk:
                 break
             chunks.extend(chunk)
@@ -723,10 +1055,8 @@ def _recv_until_match_or_timeout(
                 break
     finally:
         if callable(settimeout):
-            try:
+            with suppress(Exception):
                 settimeout(previous_timeout)
-            except Exception:
-                pass
     return bytes(chunks) if chunks else None
 
 
@@ -768,12 +1098,12 @@ def _is_timeout_error(exc: Exception) -> bool:
     return False
 
 
-def _resolve_rfcomm_channels(adapter, address: str) -> List[int]:
+def _resolve_rfcomm_channels(adapter, address: str) -> list[int]:
     try:
         resolved = list(adapter.resolve_rfcomm_channels(address) or [])
     except Exception:
         resolved = []
-    explicit_channels: List[int] = []
+    explicit_channels: list[int] = []
     for item in resolved:
         try:
             channel_id = int(item)
@@ -819,9 +1149,7 @@ def _refresh_ble_attempt_macos_workaround(
         return candidate
 
     name_matches = [
-        item
-        for item in ble_devices
-        if (item.name or "").strip().lower() == target_name
+        item for item in ble_devices if (item.name or "").strip().lower() == target_name
     ]
     if name_matches:
         name_matches.sort(key=lambda item: (item.name or "", item.address))

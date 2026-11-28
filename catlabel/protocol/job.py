@@ -6,9 +6,10 @@ from ..raster import PixelFormat, RasterSet
 from ._builders import _build_job_model_from_raster_set
 from .commands import advance_paper_cmd, retract_paper_cmd
 from .families import get_protocol_behavior
-from .steps import ProtocolStep
 from .runtime import RuntimePrintCapabilities
-from .types import ImageEncoding, ImagePipelineConfig, PaperMode
+from .steps import ProtocolStep
+from .types import ImageEncoding, ImagePipelineConfig, PageFlow, PaperMode
+
 
 class ProtocolJob:
     """Stateless payload and execution policy, independent of a live session."""
@@ -29,7 +30,9 @@ class ProtocolJob:
         else:
             normalized_payload = bytes(payload)
             if normalized_steps and normalized_payload != steps_payload:
-                raise ValueError("Protocol job payload does not match included protocol steps")
+                raise ValueError(
+                    "Protocol job payload does not match included protocol steps"
+                )
         self.payload = normalized_payload
         self.steps = normalized_steps
         self.wait_for_completion = bool(wait_for_completion)
@@ -56,6 +59,7 @@ class PrinterProtocol:
         page_index: int = 1,
         page_count: int = 1,
         runtime_capabilities: RuntimePrintCapabilities | None = None,
+        page_flow: PageFlow = PageFlow.PAGED,
     ) -> ProtocolJob:
         pipeline = self.resolve_image_pipeline(
             image_pipeline=image_pipeline,
@@ -84,6 +88,7 @@ class PrinterProtocol:
             one_length=getattr(profile, "one_length", 0),
             a4xii=bool(getattr(profile, "a4xii", False)),
             runtime_capabilities=runtime_capabilities,
+            page_flow=page_flow,
         )
         return ProtocolJob(payload=payload, steps=steps, wait_for_completion=True)
 
@@ -140,7 +145,11 @@ class PrinterProtocol:
             else:
                 pipeline = ImagePipelineConfig(
                     formats=(pixel_format_override,)
-                    + tuple(value for value in pipeline.formats if value != pixel_format_override),
+                    + tuple(
+                        value
+                        for value in pipeline.formats
+                        if value != pixel_format_override
+                    ),
                     encoding=pipeline.encoding,
                 )
         elif pipeline.default_format not in supported:

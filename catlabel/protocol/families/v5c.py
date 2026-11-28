@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from ...raster import PixelFormat
 from ..compression import compress_lzo1x_1
 from ..encoding import pack_line
 from ..packet import make_packet
-from ...raster import PixelFormat
+from ..plan import ProtocolPlan
+from ..steps import ProtocolStep
 from ..types import ImageEncoding, ImagePipelineConfig
 from .base import PrintJobRequest, ProtocolBehavior
 
@@ -18,6 +20,7 @@ V5C_NOTIFY_PAUSE = _hex_bytes("5688A70101000107FF")
 V5C_NOTIFY_RESUME = _hex_bytes("5688A70101000000FF")
 # Compressed V5C jobs are emitted in 20-row bands.
 _V5C_BAND_ROWS = 20
+
 
 def _settings_payload(blackening: int, is_text: bool) -> bytes:
     level = max(1, min(5, blackening))
@@ -48,7 +51,9 @@ def _build_a4_frames(request: PrintJobRequest) -> bytes:
     height = raster.height
     for row in range(height):
         line = raster.pixels[row * raster.width : (row + 1) * raster.width]
-        job += make_packet(0xA4, pack_line(line, lsb_first=True), request.protocol_family)
+        job += make_packet(
+            0xA4, pack_line(line, lsb_first=True), request.protocol_family
+        )
     return bytes(job)
 
 
@@ -67,25 +72,36 @@ def _build_a5_frames(request: PrintJobRequest) -> bytes:
     return bytes(job)
 
 
-def build_job(request: PrintJobRequest) -> bytes:
+def build_job(request: PrintJobRequest) -> ProtocolPlan:
     if request.width % 8 != 0:
         raise ValueError("Width must be divisible by 8")
 
-    job = bytearray()
-    job += make_packet(
-        0xA2,
-        _settings_payload(request.blackening, request.is_text),
-        request.protocol_family,
+    setup = b"".join(
+        (
+            make_packet(
+                0xA2,
+                _settings_payload(request.blackening, request.is_text),
+                request.protocol_family,
+            ),
+            make_packet(0xA3, bytes([0x01]), request.protocol_family),
+        )
     )
-    job += make_packet(0xA3, bytes([0x01]), request.protocol_family)
-    if request.image_pipeline.encoding == ImageEncoding.V5C_A5:
-        job += _build_a5_frames(request)
-    else:
-        job += _build_a4_frames(request)
-
-    job += make_packet(0xA6, bytes([0x30, 0x00]), request.protocol_family)
-    job += V5C_QUERY_STATUS_PACKET
-    return bytes(job)
+    raster = (
+        _build_a5_frames(request)
+        if request.image_pipeline.encoding == ImageEncoding.V5C_A5
+        else _build_a4_frames(request)
+    )
+    finalize = (
+        make_packet(0xA6, bytes([0x30, 0x00]), request.protocol_family)
+        + V5C_QUERY_STATUS_PACKET
+    )
+    return ProtocolPlan.sequence(
+        (
+            ProtocolStep.send("V5C setup", setup),
+            ProtocolStep.send("V5C raster", raster),
+            ProtocolStep.send("V5C finalize", finalize),
+        )
+    )
 
 
 BEHAVIOR = ProtocolBehavior(

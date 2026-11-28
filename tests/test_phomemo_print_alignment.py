@@ -76,7 +76,8 @@ class PrintImageAlignmentTests(unittest.TestCase):
         self.printed: list[Image.Image] = []
 
         async def capture(img, width_bytes, density, feed, dither=True):
-            self.printed.append(img)
+            # The client closes its working image once dispatch returns.
+            self.printed.append(img.copy())
 
         self.client._print_m02 = capture
 

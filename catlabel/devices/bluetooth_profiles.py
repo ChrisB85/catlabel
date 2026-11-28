@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-
-from ..protocol.family import ProtocolFamily
+from enum import Enum
 
 
 @dataclass(frozen=True)
@@ -26,26 +25,37 @@ class BleTransportProfile:
     flow_controlled_standard_write: bool = False
     bulk_write: BleBulkWriteProfile | None = None
     write_without_response_payload_reserve: int = 0
+    flow_resume_timeout_s: float | None = None
+    control_notify_char_uuid: str = ""
+    acquire_bluez_mtu: bool = False
 
 
 _FALLBACK = BleTransportProfile()
+_TINY = BleTransportProfile(
+    standard_chunk_cap=512,
+    prefer_generic_notify=True,
+    flow_controlled_standard_write=True,
+    flow_resume_timeout_s=600.0,
+)
 _PROFILES = {
-    ProtocolFamily.LEGACY.value: BleTransportProfile(standard_chunk_cap=512),
-    ProtocolFamily.LEGACY_PREFIXED.value: BleTransportProfile(standard_chunk_cap=512),
-    ProtocolFamily.LUCK_NORMAL.value: BleTransportProfile(),
-    ProtocolFamily.LUCK_NORMAL_A4.value: BleTransportProfile(),
-    ProtocolFamily.V5G.value: BleTransportProfile(
+    "legacy": _TINY,
+    "legacy_prefixed": _TINY,
+    "luck_normal": BleTransportProfile(),
+    "luck_normal_a4": BleTransportProfile(),
+    "v5g": BleTransportProfile(
         prefer_generic_notify=True,
         standard_chunk_cap=56 * 8,
         standard_write_delay_ms=30,
         write_without_response_payload_reserve=5,
+        acquire_bluez_mtu=True,
     ),
-    ProtocolFamily.V5C.value: BleTransportProfile(
+    "v5c": BleTransportProfile(
         prefer_generic_notify=True,
         flow_controlled_standard_write=True,
     ),
-    ProtocolFamily.V5X.value: BleTransportProfile(
+    "v5x": BleTransportProfile(
         preferred_service_uuid="0000ae30-0000-1000-8000-00805f9b34fb",
+        preferred_write_char_uuid="0000ae01-0000-1000-8000-00805f9b34fb",
         notify_char_uuid="0000ae02-0000-1000-8000-00805f9b34fb",
         bulk_write=BleBulkWriteProfile(
             char_uuid="0000ae03-0000-1000-8000-00805f9b34fb",
@@ -58,6 +68,7 @@ _PROFILES = {
     "phomemo_esc": BleTransportProfile(
         preferred_service_uuid="0000ff00-0000-1000-8000-00805f9b34fb",
         preferred_write_char_uuid="0000ff02-0000-1000-8000-00805f9b34fb",
+        prefer_generic_notify=True,
         standard_chunk_cap=128,
         standard_write_delay_ms=20,
     ),
@@ -74,6 +85,14 @@ _PROFILES = {
     "eleph_tspl": BleTransportProfile(
         preferred_service_uuid="000018f0-0000-1000-8000-00805f9b34fb",
         preferred_write_char_uuid="00002af1-0000-1000-8000-00805f9b34fb",
+        standard_chunk_cap=20,
+        standard_write_delay_ms=30,
+    ),
+    "toprint_tspl": BleTransportProfile(
+        standard_chunk_cap=180,
+        standard_write_delay_ms=10,
+    ),
+    "toprint_hprt_esc": BleTransportProfile(
         standard_chunk_cap=180,
         standard_write_delay_ms=10,
     ),
@@ -92,12 +111,12 @@ _PROFILES = {
 
 
 def get_ble_transport_profile(
-    protocol_family: ProtocolFamily | str | None,
+    protocol_family: str | None,
 ) -> BleTransportProfile:
-    if isinstance(protocol_family, ProtocolFamily):
+    if isinstance(protocol_family, Enum):
         key = protocol_family.value
     elif protocol_family is None:
-        key = ProtocolFamily.LEGACY.value
+        key = "legacy"
     else:
         key = str(protocol_family).strip().lower()
     return _PROFILES.get(key, _FALLBACK)

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from enum import Enum
 from dataclasses import dataclass
 
 from ..raster import PixelFormat
+from .family import ProtocolStrEnum
 
 
-class ImageEncoding(str, Enum):
+class ImageEncoding(ProtocolStrEnum):
     LEGACY_RAW = "legacy_raw"
     LEGACY_RLE = "legacy_rle"
     LUCK_NORMAL_RAW = "luck_normal_raw"
@@ -21,11 +21,15 @@ class ImageEncoding(str, Enum):
     DCK_DEFAULT = "dck_default"
     ELEPH_HPRT_ESC_RASTER = "eleph_hprt_esc_raster"
     ELEPH_TSPL_BITMAP = "eleph_tspl_bitmap"
+    TOPRINT_HPRT_ESC_RASTER = "toprint_hprt_esc_raster"
+    TOPRINT_TSPL_BITMAP = "toprint_tspl_bitmap"
+    YK_ASTRA_P1_RAW = "yk_astra_p1_raw"
     INSTAPRINT_CORE_RASTER = "instaprint_core_raster"
     FUNNY_LX_RASTER = "funny_lx_raster"
+    PHOMEMO_ESC_RASTER = "phomemo_esc_raster"
 
 
-class PaperMode(str, Enum):
+class PaperMode(ProtocolStrEnum):
     PLAIN = "plain"
     A4_SHEET = "a4_sheet"
     TAG = "tag"
@@ -48,6 +52,11 @@ class PaperMode(str, Enum):
         return labels[self]
 
 
+class PageFlow(ProtocolStrEnum):
+    PAGED = "paged"
+    CONTINUOUS = "continuous"
+
+
 @dataclass(frozen=True)
 class ImagePipelineConfig:
     formats: tuple[PixelFormat, ...]
@@ -56,10 +65,7 @@ class ImagePipelineConfig:
     def __post_init__(self) -> None:
         if not self.formats:
             raise ValueError("Image pipeline formats must not be empty")
-        normalized = tuple(
-            value if isinstance(value, PixelFormat) else PixelFormat(str(value))
-            for value in self.formats
-        )
+        normalized = tuple(_normalize_pixel_format(value) for value in self.formats)
         if len(set(normalized)) != len(normalized):
             raise ValueError("Image pipeline formats must be unique")
         object.__setattr__(self, "formats", normalized)
@@ -71,7 +77,7 @@ class ImagePipelineConfig:
     def supports(self, pixel_format: PixelFormat) -> bool:
         return pixel_format in self.formats
 
-    def with_default_format(self, pixel_format: PixelFormat) -> "ImagePipelineConfig":
+    def with_default_format(self, pixel_format: PixelFormat) -> ImagePipelineConfig:
         if pixel_format not in self.formats:
             raise ValueError(
                 f"Image pipeline does not support raster format {pixel_format.value}"
@@ -82,3 +88,7 @@ class ImagePipelineConfig:
             value for value in self.formats if value != pixel_format
         )
         return ImagePipelineConfig(formats=reordered, encoding=self.encoding)
+
+
+def _normalize_pixel_format(value: object) -> PixelFormat:
+    return value if isinstance(value, PixelFormat) else PixelFormat(str(value))

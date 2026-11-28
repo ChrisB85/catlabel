@@ -1,15 +1,21 @@
+"""Application and data paths shared by the backend."""
+
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
-DEFAULT_DATA_DIR = "data"
+APPLICATION_ROOT = Path(__file__).resolve().parents[2]
 
+_configured_data_directory = os.environ.get("CATLABEL_DATA_DIR")
+DATA_DIRECTORY = (
+    Path.cwd() / "data"
+    if _configured_data_directory is None
+    else Path(_configured_data_directory).expanduser()
+)
+if not DATA_DIRECTORY.is_absolute():
+    raise ValueError("CATLABEL_DATA_DIR must be an absolute path")
 
-def data_dir() -> str:
-    """Directory holding the database, fonts and imported assets."""
-    return os.environ.get("CATLABEL_DATA_DIR") or DEFAULT_DATA_DIR
-
-
-def fonts_dir() -> str:
-    """Directory holding font files served under /fonts."""
-    return os.path.join(data_dir(), "fonts")
+FONTS_DIRECTORY = DATA_DIRECTORY / "fonts"
+FRONTEND_DIRECTORY = APPLICATION_ROOT / "frontend" / "dist"
+LEGACY_FONTS_DIRECTORY = APPLICATION_ROOT / "fonts"

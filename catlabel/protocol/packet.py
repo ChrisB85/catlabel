@@ -1,10 +1,92 @@
 from __future__ import annotations
 
-from typing import Optional
+from dataclasses import dataclass, field
 
 import crc8
 
 from .family import ProtocolFamily
+
+
+@dataclass(frozen=True)
+class PrefixedPacket:
+    raw: bytes
+    opcode: int
+    flags: int
+    payload: bytes
+    start_offset: int = field(default=0, compare=False)
+
+
+class PrefixedPacketStreamDecoder:
+    """Decode fragmented or coalesced packets from a prefixed byte stream."""
+
+    def __init__(self, protocol_family: ProtocolFamily | str) -> None:
+        family = ProtocolFamily.from_value(protocol_family)
+        self._prefix = family.require_packet_prefix()
+        self._buffer = bytearray()
+        self._received_byte_count = 0
+
+    @property
+    def received_byte_count(self) -> int:
+        """Count all received bytes, including noise and incomplete frames."""
+        return self._received_byte_count
+
+    def feed(self, data: bytes) -> tuple[PrefixedPacket, ...]:
+        self._buffer.extend(data)
+        self._received_byte_count += len(data)
+        packets: list[PrefixedPacket] = []
+        prefix_length = len(self._prefix)
+        header_length = prefix_length + 4
+
+        while self._buffer:
+            marker = self._buffer.find(self._prefix)
+            if marker < 0:
+                keep = self._partial_prefix_length()
+                if keep:
+                    del self._buffer[:-keep]
+                else:
+                    self._buffer.clear()
+                break
+            if marker:
+                del self._buffer[:marker]
+            if len(self._buffer) < header_length:
+                break
+
+            payload_length_offset = prefix_length + 2
+            payload_length = int.from_bytes(
+                self._buffer[payload_length_offset : payload_length_offset + 2],
+                "little",
+            )
+            packet_length = header_length + payload_length + 2
+            if len(self._buffer) < packet_length:
+                break
+
+            raw = bytes(self._buffer[:packet_length])
+            payload = raw[header_length : header_length + payload_length]
+            if raw[-1] != 0xFF or crc8_value(payload) != raw[-2]:
+                del self._buffer[0]
+                continue
+            packets.append(
+                PrefixedPacket(
+                    raw=raw,
+                    opcode=raw[prefix_length],
+                    flags=raw[prefix_length + 1],
+                    payload=payload,
+                    start_offset=self._received_byte_count - len(self._buffer),
+                )
+            )
+            del self._buffer[:packet_length]
+        return tuple(packets)
+
+    @property
+    def pending(self) -> bytes:
+        return bytes(self._buffer)
+
+    def _partial_prefix_length(self) -> int:
+        limit = min(len(self._buffer), len(self._prefix) - 1)
+        for length in range(limit, 0, -1):
+            if bytes(self._buffer[-length:]) == self._prefix[:length]:
+                return length
+        return 0
 
 
 def crc8_value(data: bytes) -> int:
@@ -14,14 +96,14 @@ def crc8_value(data: bytes) -> int:
     return hasher.digest()[0]
 
 
-def make_packet(cmd: int, payload: bytes, protocol_family: ProtocolFamily | str) -> bytes:
+def make_packet(
+    cmd: int, payload: bytes, protocol_family: ProtocolFamily | str
+) -> bytes:
     """Wrap a payload in the printer command packet format."""
     family = ProtocolFamily.from_value(protocol_family)
     prefix = family.require_packet_prefix()
     length = len(payload)
-    header = prefix + bytes(
-        [cmd & 0xFF, 0x00, length & 0xFF, (length >> 8) & 0xFF]
-    )
+    header = prefix + bytes([cmd & 0xFF, 0x00, length & 0xFF, (length >> 8) & 0xFF])
     checksum = crc8_value(payload)
     return header + payload + bytes([checksum, 0xFF])
 
@@ -30,7 +112,7 @@ def prefixed_packet_length(
     data: bytes,
     offset: int,
     protocol_family: ProtocolFamily | str,
-) -> Optional[int]:
+) -> int | None:
     family = ProtocolFamily.from_value(protocol_family)
     prefix = family.packet_prefix
     if prefix is None:
@@ -81,16 +163,23 @@ def prefixed_packet_payload(
     packet: bytes,
     protocol_family: ProtocolFamily | str,
 ) -> bytes | None:
+    """Extract declared payload bytes without requiring or validating a trailer.
+
+    Matches TiMini-Print commit 7be93f549597fe7e82ef67e3102c6233aa875f28.
+    This is a payload accessor, not proof that a complete valid frame arrived;
+    the stream decoder still requires the CRC and footer before emitting a frame.
+    """
     family = ProtocolFamily.from_value(protocol_family)
     prefix = family.packet_prefix
     if prefix is None:
         return None
-    packet_length = prefixed_packet_length(packet, 0, family)
-    if packet_length is None:
+    payload_start = len(prefix) + 4
+    if len(packet) < payload_start or not packet.startswith(prefix):
         return None
     payload_length_offset = len(prefix) + 2
     payload_length = packet[payload_length_offset] | (
         packet[payload_length_offset + 1] << 8
     )
-    payload_start = len(prefix) + 4
+    if payload_start + payload_length > len(packet):
+        return None
     return packet[payload_start : payload_start + payload_length]

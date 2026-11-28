@@ -17,7 +17,6 @@ _PACKET_HALF_BYTES = 48
 _DIRECT_VARIANT = "lx_d_direct"
 _REVERSED_VARIANT = "lx_d_reversed"
 _SUPPORTED_VARIANTS = frozenset({_DIRECT_VARIANT, _REVERSED_VARIANT})
-_FEED_PAPER_CMD = bytes.fromhex("5a 03 81 00 04 00 00 00 00 00 00 00")
 
 
 @dataclass(frozen=True)
@@ -26,12 +25,35 @@ class FunnyLxCrc:
     high: bytes
 
 
+@dataclass(frozen=True)
+class FunnyLxStatus:
+    battery: int
+    paper: int
+    temp: int
+    voltage: int
+    darkness: int
+
+
+def decode_status(payload: bytes) -> FunnyLxStatus | None:
+    if len(payload) < 8 or payload[:2] != b"\x5a\x02":
+        return None
+    return FunnyLxStatus(
+        battery=payload[2],
+        paper=payload[3],
+        temp=payload[5],
+        voltage=payload[6],
+        darkness=payload[7] + 1,
+    )
+
+
 def crc16_xmodem(data: bytes) -> int:
     crc = 0
     for value in data:
         crc ^= value << 8
         for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+            crc = (
+                ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+            )
     return crc
 
 
@@ -63,7 +85,7 @@ def build_job(request: PrintJobRequest) -> ProtocolPlan:
     if request.is_first_page:
         darkness = max(1, min(5, int(request.blackening or 4))) - 1
         steps.append(ProtocolStep.send("darkness", bytes([0x5A, 0x0C, darkness])))
-    steps.append(ProtocolStep.send("print header", b"\x5A\x04" + total + b"\x00\x00"))
+    steps.append(ProtocolStep.send("print header", b"\x5a\x04" + total + b"\x00\x00"))
     steps.extend(
         ProtocolStep.send(f"image packet {index}", packet)
         for index, packet in enumerate(_image_packets(content, variant), start=1)
@@ -78,7 +100,7 @@ def build_job(request: PrintJobRequest) -> ProtocolPlan:
     steps.append(
         ProtocolStep.query(
             "print footer",
-            b"\x5A\x04" + total + b"\x01",
+            b"\x5a\x04" + total + b"\x01",
             expect=ProtocolReplyExpectation.NONE,
             timeout_sec=10.0,
             reply_matcher=_footer_matcher(total),
@@ -106,23 +128,26 @@ def _u16be(value: int) -> bytes:
 
 
 def _image_transfer_ready_matcher() -> ProtocolReplyMatcher:
-    complete = lambda raw: raw.startswith(b"\x5A\x06")
-    return ProtocolReplyMatcher(complete=complete, matches=lambda raw: bool(raw and complete(raw)))
+    def complete(raw: bytes) -> bool:
+        return raw.startswith(b"\x5a\x06")
+
+    return ProtocolReplyMatcher(
+        complete=complete, matches=lambda raw: bool(raw and complete(raw))
+    )
 
 
 def _footer_matcher(total: bytes) -> ProtocolReplyMatcher:
     def complete(raw: bytes) -> bool:
-        return len(raw) >= 5 and raw[:2] == b"\x5A\x04" and raw[2:4] == total and raw[4] == 1
+        return (
+            len(raw) >= 5
+            and raw[:2] == b"\x5a\x04"
+            and raw[2:4] == total
+            and raw[4] == 1
+        )
 
-    return ProtocolReplyMatcher(complete=complete, matches=lambda raw: bool(raw and complete(raw)))
-
-
-def advance_paper_cmd(_dpi: int, _family, _variant: str | None = None) -> bytes:
-    return _FEED_PAPER_CMD
-
-
-def retract_paper_cmd(_dpi: int, _family, _variant: str | None = None) -> bytes:
-    return b""
+    return ProtocolReplyMatcher(
+        complete=complete, matches=lambda raw: bool(raw and complete(raw))
+    )
 
 
 BEHAVIOR = ProtocolBehavior(
@@ -133,7 +158,5 @@ BEHAVIOR = ProtocolBehavior(
     image_encoding_support={ImageEncoding.FUNNY_LX_RASTER: (PixelFormat.BW1,)},
     supported_protocol_variants=tuple(sorted(_SUPPORTED_VARIANTS)),
     supported_paper_modes=(PaperMode.PLAIN,),
-    advance_paper_builder=advance_paper_cmd,
-    retract_paper_builder=retract_paper_cmd,
     job_builder=build_job,
 )

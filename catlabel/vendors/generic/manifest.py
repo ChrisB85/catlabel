@@ -1,10 +1,8 @@
-from typing import Dict, List, Optional
-
+from ...protocol.families.v5g import V5G_DENSITY_MAX, V5G_DENSITY_MIN
 from ..manifest import VendorManifest
+from ..utils import _registry_models, extract_raw_hardware_info
 from .client import GenericClient
 from .models import PrinterModelRegistry
-from ..utils import _registry_models, extract_raw_hardware_info
-from ...protocol.families.v5g import V5G_DENSITY_MAX, V5G_DENSITY_MIN
 
 
 class GenericManifest(VendorManifest):
@@ -18,9 +16,57 @@ class GenericManifest(VendorManifest):
 
     def _build_capabilities(self, raw_info: dict) -> dict:
         protocol_family = str(raw_info.get("protocol_family") or "").lower()
+        if protocol_family == "phomemo_esc":
+            return {
+                "speed": {"available": False},
+                "energy": {"available": False},
+                "density": {
+                    "available": True,
+                    "min": 1,
+                    "max": 5,
+                    "default": None,
+                    "allow_auto": True,
+                    "scale": "level",
+                },
+                "feed": {"available": False},
+            }
+        if protocol_family in {"luck_normal", "luck_normal_a4"}:
+            minimum = raw_info.get("min_density")
+            maximum = raw_info.get("max_density")
+            default = raw_info.get("default_density")
+            return {
+                "speed": {"available": False},
+                "energy": {"available": False},
+                "density": {
+                    "available": True,
+                    "min": 1 if minimum is None else minimum,
+                    "max": 5 if maximum is None else maximum,
+                    "default": 3 if default is None else default,
+                    "allow_auto": False,
+                    "scale": "level",
+                },
+                "feed": {"available": True, "default": 0},
+            }
+        if protocol_family == "yk_astra_p1":
+            return {
+                "speed": {
+                    "available": True,
+                    "min": 0,
+                    "max": min(255, int(raw_info.get("max_speed", 25))),
+                    "default": raw_info.get("default_speed", 25),
+                },
+                "energy": {"available": False},
+                "density": {
+                    "available": True,
+                    "min": raw_info.get("min_density", 5),
+                    "max": raw_info.get("max_density", 13),
+                    "default": raw_info.get("default_density", 9),
+                    "allow_auto": False,
+                    "scale": "level",
+                },
+                "feed": {"available": False},
+            }
         if protocol_family in {
-            "luck_normal",
-            "luck_normal_a4",
             "v5g",
             "v5x",
             "v5c",
@@ -69,9 +115,9 @@ class GenericManifest(VendorManifest):
             "feed": {"available": True, "default": 50},
         }
 
-    def get_supported_models(self) -> List[Dict]:
+    def get_supported_models(self) -> list[dict]:
         registry = PrinterModelRegistry.load()
-        results: List[Dict] = []
+        results: list[dict] = []
         seen = set()
 
         for model in _registry_models(registry):
@@ -89,7 +135,7 @@ class GenericManifest(VendorManifest):
 
         return results
 
-    def get_presets(self) -> List[Dict]:
+    def get_presets(self) -> list[dict]:
         return [
             {
                 "name": "Roll: Standard Square (48x48mm)",
@@ -163,7 +209,9 @@ class GenericManifest(VendorManifest):
             },
         ]
 
-    def identify_device(self, name: str, device=None, mac: Optional[str] = None) -> Optional[Dict]:
+    def identify_device(
+        self, name: str, device=None, mac: str | None = None
+    ) -> dict | None:
         registry = PrinterModelRegistry.load()
         model = None
 
@@ -171,7 +219,9 @@ class GenericManifest(VendorManifest):
         if device and hasattr(device, "model") and device.model:
             model = device.model
         else:
-            match = registry.detect_with_origin(name, mac)
+            match = registry.detect_with_origin(
+                name, mac, manufacturer_data=getattr(device, "manufacturer_data", None)
+            )
             model = match.model if match else None
 
         if model:
@@ -186,7 +236,7 @@ class GenericManifest(VendorManifest):
 
         return None
 
-    def get_fallback_info(self) -> Dict:
+    def get_fallback_info(self) -> dict:
         raw = {
             "name": "Generic Printer",
             "vendor": "generic",

@@ -1,26 +1,25 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import HeadlessPage from './components/HeadlessPage';
+import { useStore } from './store';
 import { getPageIndices } from './utils/canvasPages';
 import { getPrintJobCount, getRenderPixelCount, MAX_PRINT_JOBS, MAX_RENDER_PIXELS } from './utils/batchData';
 
 
 export default function HeadlessRenderer() {
-  const [payload, setPayload] = useState(() => window.__INJECTED_PAYLOAD__ || null);
-  const [currentIndex, setCurrentIndex] = useState(0);
-  const resultsRef = useRef([]);
-  const completedRef = useRef(false);
-
-  const markDone = useCallback((images, error = null) => {
-    window.__RENDERED_IMAGES__ = images;
-    window.__RENDER_ERROR__ = error ? String(error.message || error) : null;
-    if (!document.getElementById('render-done')) {
-      const doneMarker = document.createElement('div');
-      doneMarker.id = 'render-done';
-      doneMarker.style.opacity = '0';
-      document.body.appendChild(doneMarker);
-    }
+  const [fontsReady, setFontsReady] = useState(false);
+  const [fontError, setFontError] = useState(null);
+  useEffect(() => {
+    window.__CATLABEL_HEADLESS_VERSION__ = 1;
+    window.__CATLABEL_RENDER_STREAM_VERSION__ = 1;
+    let active = true;
+    useStore.getState().fetchFonts().then((loaded) => {
+      if (!active) return;
+      if (loaded === false) setFontError(new Error('Label fonts could not be loaded.'));
+      setFontsReady(true);
+    });
+    return () => { active = false; };
   }, []);
-
+  const [payload, setPayload] = useState(() => window.__INJECTED_PAYLOAD__ || null);
   useEffect(() => {
     if (payload) return undefined;
 
@@ -36,7 +35,47 @@ export default function HeadlessRenderer() {
     };
   }, [payload]);
 
+  return payload && fontsReady ? <HeadlessJob payload={payload} initialError={fontError} /> : null;
+}
+
+function HeadlessJob({ payload, initialError }) {
+  const [currentIndex, setCurrentIndex] = useState(0);
+  const resultsRef = useRef([]);
+  const pendingFrameRef = useRef(null);
+  const ownedAckRef = useRef(null);
+  const completedRef = useRef(false);
+  useEffect(() => {
+    completedRef.current = false;
+    return () => {
+      completedRef.current = true;
+      if (window.__CATLABEL_RENDER_FRAME__ === pendingFrameRef.current) delete window.__CATLABEL_RENDER_FRAME__;
+      if (window.__CATLABEL_ACK_RENDER_FRAME__ === ownedAckRef.current) delete window.__CATLABEL_ACK_RENDER_FRAME__;
+      pendingFrameRef.current = null;
+      ownedAckRef.current = null;
+      resultsRef.current = [];
+    };
+  }, []);
+
+  const markDone = useCallback((images, error = null) => {
+    if (window.__CATLABEL_RENDER_FRAME__ === pendingFrameRef.current) delete window.__CATLABEL_RENDER_FRAME__;
+    if (window.__CATLABEL_ACK_RENDER_FRAME__ === ownedAckRef.current) delete window.__CATLABEL_ACK_RENDER_FRAME__;
+    pendingFrameRef.current = null;
+    ownedAckRef.current = null;
+    resultsRef.current = [];
+    window.__RENDERED_IMAGES__ = images;
+    window.__RENDER_ERROR__ = error ? String(error.message || error) : null;
+    if (!document.getElementById('render-done')) {
+      const doneMarker = document.createElement('div');
+      doneMarker.id = 'render-done';
+      doneMarker.style.opacity = '0';
+      document.body.appendChild(doneMarker);
+    }
+  }, []);
+
+
+
   const renderPlan = useMemo(() => {
+    if (initialError) return { jobs: [], error: initialError };
     if (!payload) return { jobs: [], error: null };
 
     const canvasState = payload.canvas_state || {};
@@ -83,13 +122,10 @@ export default function HeadlessRenderer() {
     });
 
     return { jobs, error: null };
-  }, [payload]);
+  }, [payload, initialError]);
   const renderJobs = renderPlan.jobs;
 
   useEffect(() => {
-    resultsRef.current = [];
-    completedRef.current = false;
-    setCurrentIndex(0);
     window.__RENDERED_IMAGES__ = [];
     window.__RENDER_ERROR__ = null;
 
@@ -97,7 +133,7 @@ export default function HeadlessRenderer() {
     if (doneMarker) {
       doneMarker.remove();
     }
-  }, [payload, renderJobs]);
+  }, []);
 
   useEffect(() => {
     if (payload && renderJobs.length === 0) {
@@ -106,7 +142,30 @@ export default function HeadlessRenderer() {
   }, [markDone, renderJobs.length, renderPlan.error, payload]);
 
   const handlePageReady = useCallback((b64) => {
-    if (completedRef.current) return;
+    if (completedRef.current || pendingFrameRef.current) return;
+    if (payload.stream_output === true) {
+      const frame = Object.freeze({ index: currentIndex, total: renderJobs.length, payload: b64 });
+      pendingFrameRef.current = frame;
+      window.__CATLABEL_RENDER_FRAME__ = frame;
+      const acknowledge = (index) => {
+        if (completedRef.current || pendingFrameRef.current !== frame || index !== frame.index) return false;
+        pendingFrameRef.current = null;
+        delete window.__CATLABEL_RENDER_FRAME__;
+        if (index + 1 === renderJobs.length) {
+          completedRef.current = true;
+          markDone([]);
+        } else {
+          // Remove the callback too: its closure owns the prior page's data URL.
+          if (window.__CATLABEL_ACK_RENDER_FRAME__ === acknowledge) delete window.__CATLABEL_ACK_RENDER_FRAME__;
+          ownedAckRef.current = null;
+          setCurrentIndex(index + 1);
+        }
+        return true;
+      };
+      ownedAckRef.current = acknowledge;
+      window.__CATLABEL_ACK_RENDER_FRAME__ = acknowledge;
+      return;
+    }
     const next = [...resultsRef.current, b64];
     resultsRef.current = next;
 
@@ -116,10 +175,8 @@ export default function HeadlessRenderer() {
       return;
     }
 
-    window.setTimeout(() => {
-      setCurrentIndex((idx) => idx + 1);
-    }, 50);
-  }, [markDone, renderJobs.length]);
+    setCurrentIndex((idx) => idx + 1);
+  }, [currentIndex, markDone, payload.stream_output, renderJobs.length]);
 
   const handlePageError = useCallback((error) => {
     if (completedRef.current) return;
