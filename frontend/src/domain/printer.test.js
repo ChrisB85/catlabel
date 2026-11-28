@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest';
 
 import {
+  clampPrintWidthPx,
   isPrinterProfile,
   isPrinterScanResponse,
   isPrinterSupportedModelsResponse,
@@ -122,4 +123,25 @@ test('printer profile preserves backend nullable settings', () => {
     feed_lines: '0',
     paper_mode: null,
   })).toBe(false);
+});
+
+test('printer profile accepts the paper alignment and older profiles without it', () => {
+  const base = {
+    id: 7, mac_address: 'AA:BB:CC:DD:EE:FF', name: null, transport: 'BLE',
+    default_darkness: 3, speed: null, energy: null, feed_lines: null, paper_mode: null,
+  };
+  expect(isPrinterProfile({ ...base, paper_alignment: 'left' })).toBe(true);
+  expect(isPrinterProfile({ ...base, paper_alignment: null })).toBe(true);
+  expect(isPrinterProfile(base)).toBe(true);
+  expect(isPrinterProfile({ ...base, paper_alignment: 3 })).toBe(false);
+});
+
+test('print width follows narrower paper but never exceeds the head', () => {
+  // 25 mm paper on a 576-dot, 300 dpi head.
+  expect(clampPrintWidthPx(295, 576)).toBe(295);
+  expect(clampPrintWidthPx(700, 576)).toBe(576);
+  expect(clampPrintWidthPx(0, 576)).toBe(1);
+  expect(clampPrintWidthPx(295.6, 576)).toBe(296);
+  // Without a known head the value is only kept positive.
+  expect(clampPrintWidthPx(700, undefined)).toBe(700);
 });

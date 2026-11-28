@@ -88,6 +88,7 @@ export interface PrinterProfile {
   energy: number | null;
   feed_lines: number | null;
   paper_mode: string | null;
+  paper_alignment?: string | null;
   [metadata: string]: unknown;
 }
 
@@ -228,4 +229,12 @@ export const isPrinterProfile = (value: unknown): value is PrinterProfile => (
   && isNullableFiniteNumber(value.energy)
   && isNullableFiniteNumber(value.feed_lines)
   && isNullableString(value.paper_mode)
+  && (value.paper_alignment === undefined || isNullableString(value.paper_alignment))
 );
+
+// Paper narrower than the head prints at its own width; nothing wider than the
+// head can print outside split mode, which the caller handles.
+export const clampPrintWidthPx = (widthPx: number, headWidthPx: number | undefined): number => {
+  const width = Math.max(1, Math.round(widthPx));
+  return headWidthPx && headWidthPx > 0 ? Math.min(width, headWidthPx) : width;
+};

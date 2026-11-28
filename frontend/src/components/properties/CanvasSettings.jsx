@@ -3,6 +3,7 @@ import { useStore } from '../../store';
 import { useShallow } from 'zustand/react/shallow';
 import { inputClass, labelClass } from './styles';
 import { MmScrubberInput, ScrubberInput } from '../NumericInput';
+import { clampPrintWidthPx } from '../../domain/printer';
 
 export default function CanvasSettings({ multCopies, setMultCopies }) {
   const { canvasWidth, canvasHeight, canvasBorder, setCanvasBorder, canvasBorderThickness, setCanvasBorderThickness, setCanvasGeometry, getMmToPx, isRotated, setIsRotated, splitMode, setSplitMode, selectedPrinterInfo } = useStore(useShallow(state => ({
@@ -22,6 +23,8 @@ export default function CanvasSettings({ multCopies, setMultCopies }) {
   })));
   const tabId = useId();
   const isPreCut = selectedPrinterInfo?.media_type === 'pre-cut';
+  // Narrower paper than the head is set here; split mode prints wider designs.
+  const printWidth = (value) => (splitMode ? Math.max(1, Math.round(value)) : clampPrintWidthPx(value, selectedPrinterInfo?.width_px));
   return <>
     <div className="space-y-4">
       <h2 className="text-lg font-serif tracking-tight text-neutral-900 dark:text-white pb-2 border-b border-neutral-100 dark:border-neutral-800">Dimensions</h2>
@@ -58,15 +61,13 @@ export default function CanvasSettings({ multCopies, setMultCopies }) {
           name="width"
           label={isRotated ? "Paper Length" : "Print Width"}
           value={canvasWidth}
-          onChange={(e) => setCanvasGeometry(Number(e.target.value), canvasHeight, isRotated)}
-          disabled={!isRotated}
+          onChange={(e) => setCanvasGeometry(isRotated ? Number(e.target.value) : printWidth(Number(e.target.value)), canvasHeight, isRotated)}
         />
         <MmScrubberInput
           name="height"
           label={isRotated ? "Print Width" : "Paper Length"}
           value={canvasHeight}
-          onChange={(e) => setCanvasGeometry(canvasWidth, Number(e.target.value), isRotated)}
-          disabled={isRotated}
+          onChange={(e) => setCanvasGeometry(canvasWidth, isRotated ? printWidth(Number(e.target.value)) : Number(e.target.value), isRotated)}
         />
       </div>
     </div>

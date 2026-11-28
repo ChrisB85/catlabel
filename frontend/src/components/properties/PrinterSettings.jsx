@@ -5,7 +5,7 @@ import { inputClass, labelClass } from './styles';
 import { apiJson } from '../../utils/apiClient';
 import { isPrinterProfile } from '../../domain/printer';
 
-const profileSnapshot = profile => JSON.stringify([profile?.speed, profile?.energy, profile?.feed_lines, profile?.paper_mode || null]);
+const profileSnapshot = profile => JSON.stringify([profile?.speed, profile?.energy, profile?.feed_lines, profile?.paper_mode || null, profile?.paper_alignment || null]);
 
 export default function PrinterSettings() {
   const { selectedPrinter, selectedPrinterInfo, printerProfile, dither, setDither, canvasWidth, canvasHeight, setCanvasGeometry, getMmToPx, getPxToMm, isRotated } = useStore(useShallow(state => ({
@@ -47,11 +47,11 @@ export default function PrinterSettings() {
   const snapshot = profileSnapshot(printerProfile);
   const handleProfileChange = (e) => {
     const { name, value } = e.target;
-    if (name === 'paper_mode') {
+    if (name === 'paper_mode' || name === 'paper_alignment') {
       useStore.setState((state) => ({
         printerProfile: {
           ...state.printerProfile,
-          paper_mode: value || null
+          [name]: value || null
         }
       }));
       return;
@@ -88,7 +88,7 @@ export default function PrinterSettings() {
     try {
       const result = await apiJson(`/api/printers/${printer}/profile`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...profile, paper_mode: profile.paper_mode || '' })
+        body: JSON.stringify({ ...profile, paper_mode: profile.paper_mode || '', paper_alignment: profile.paper_alignment || '' })
       }, { validate: isPrinterProfile });
       if (request.current === id) setSave({ status: 'saved', printer, snapshot: profileSnapshot(result) });
     } catch (error) {
@@ -256,6 +256,26 @@ export default function PrinterSettings() {
           </select>
           <p className="text-[11px] text-neutral-600 dark:text-neutral-300 mt-1">
             Controls media alignment for printers whose firmware supports labels, marks, folders, or tattoo paper.
+          </p>
+        </div>
+      )}
+
+      {caps.alignment?.available && (
+        <div>
+          <label className={labelClass} htmlFor={`${tabId}-paper-alignment`}>Paper Position</label>
+          <select id={`${tabId}-paper-alignment`}
+            name="paper_alignment"
+            value={printerProfile?.paper_alignment || 'center'}
+            onChange={handleProfileChange}
+            disabled={!selectedPrinter}
+            className={inputClass}
+          >
+            <option value="left">Left edge of the head</option>
+            <option value="center">Centre of the head</option>
+            <option value="right">Right edge of the head</option>
+          </select>
+          <p className="text-[11px] text-neutral-600 dark:text-neutral-300 mt-1">
+            Where paper narrower than the print head sits. Labels as wide as the head are unaffected.
           </p>
         </div>
       )}

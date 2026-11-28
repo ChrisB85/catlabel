@@ -33,6 +33,10 @@ class PrinterProfileUpdate(BaseModel):
     energy: int | None = None
     feed_lines: int | None = None
     paper_mode: str | None = None
+    paper_alignment: str | None = None
+
+
+PAPER_ALIGNMENTS = frozenset({"left", "center", "right"})
 
 
 # This is the one process-local discovery cache used by direct service callers.
@@ -198,6 +202,13 @@ def update_printer_profile(
                 )
             except ValueError as exc:
                 raise ServiceError(400, "Unsupported paper mode", cause=exc) from exc
+        if update.paper_alignment is not None:
+            if update.paper_alignment == "":
+                profile.paper_alignment = None
+            elif update.paper_alignment in PAPER_ALIGNMENTS:
+                profile.paper_alignment = update.paper_alignment
+            else:
+                raise ServiceError(400, "Unsupported paper alignment")
 
         session.add(profile)
         session.commit()

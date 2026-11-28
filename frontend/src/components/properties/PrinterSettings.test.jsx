@@ -57,3 +57,24 @@ test('PD01 explains its speed limitation without advertising an unsupported defa
   expect(container.textContent).not.toContain('Speed Auto');
   expect(container.querySelector('input[name=speed]')).toBeNull();
 });
+
+test('paper alignment is offered where the printer supports it and saved with the profile', async () => {
+  useStore.setState({ selectedPrinterInfo: { capabilities: {
+    density: { available: true, min: 1, max: 5 }, alignment: { available: true } } } });
+  const api = vi.spyOn(apiClient, 'apiJson').mockResolvedValue({ ...profile, paper_alignment: 'left' });
+  await mount();
+  const select = container.querySelector('select[name=paper_alignment]');
+  expect(select.value).toBe('center');
+  await act(() => {
+    select.value = 'left';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  expect(useStore.getState().printerProfile.paper_alignment).toBe('left');
+  await save();
+  expect(JSON.parse(api.mock.calls[0][1].body).paper_alignment).toBe('left');
+});
+
+test('paper alignment stays hidden for printers that place the label themselves', async () => {
+  await mount();
+  expect(container.querySelector('select[name=paper_alignment]')).toBeNull();
+});

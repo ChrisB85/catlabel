@@ -66,6 +66,32 @@ class PrinterServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.status_code, 400)
         self.assertEqual(raised.exception.detail, "Unsupported paper mode")
 
+    def test_paper_alignment_is_stored_cleared_and_validated(self) -> None:
+        mac = "AA:BB:CC:DD:EE:01"
+        for value in ("left", "center", "right"):
+            with self.subTest(value=value):
+                updated = printers.update_printer_profile(
+                    mac, PrinterProfileUpdate(paper_alignment=value), db_engine=self.engine
+                )
+                self.assertEqual(updated.paper_alignment, value)
+
+        untouched = printers.update_printer_profile(
+            mac, PrinterProfileUpdate(speed=2), db_engine=self.engine
+        )
+        self.assertEqual(untouched.paper_alignment, "right")
+
+        cleared = printers.update_printer_profile(
+            mac, PrinterProfileUpdate(paper_alignment=""), db_engine=self.engine
+        )
+        self.assertIsNone(cleared.paper_alignment)
+
+        with self.assertRaises(ServiceError) as raised:
+            printers.update_printer_profile(
+                mac, PrinterProfileUpdate(paper_alignment="diagonal"), db_engine=self.engine
+            )
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertEqual(raised.exception.detail, "Unsupported paper alignment")
+
     async def test_scan_filters_devices_and_updates_the_supplied_cache(self) -> None:
         supported = SimpleNamespace(
             name="Phomemo M02",

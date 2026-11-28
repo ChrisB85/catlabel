@@ -14,6 +14,9 @@ class PrinterProfile(SQLModel, table=True):
     energy: int | None = None
     feed_lines: int | None = None
     paper_mode: str | None = None
+    # Where paper narrower than the head sits across it: "left" (raster column
+    # 0), "center" or "right". None means the printer's default, centred.
+    paper_alignment: str | None = None
 
 
 class Font(SQLModel, table=True):

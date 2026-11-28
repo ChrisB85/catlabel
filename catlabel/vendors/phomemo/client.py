@@ -154,24 +154,29 @@ class PhomemoClient(BasePrinterClient):
         await self.transport.write(data, chunk_size=128, interval_ms=20)
 
     @staticmethod
-    def _center_on_print_width(img: Image.Image, print_width_px: int) -> Image.Image:
-        """Centre a narrow label on the head.
+    def _place_on_head(
+        img: Image.Image, print_width_px: int, alignment: str | None = None
+    ) -> Image.Image:
+        """Pad a narrow label to the head width where the paper sits.
 
-        The raster header carries the image's own width, and the printer puts the
-        whole difference on one side, so a label narrower than the head prints
-        off-centre by half of it.
+        The raster header carries the image's own width and the printer starts
+        it at column 0, so a label narrower than the head is placed explicitly:
+        "left" keeps column 0, "right" ends at the last column, and anything
+        else (the default) centres it.
         """
         if img.width >= print_width_px:
             return img
+        spare = print_width_px - img.width
+        offset = 0 if alignment == "left" else spare if alignment == "right" else spare // 2
         canvas = Image.new("RGB", (print_width_px, img.height), "white")
         with img.convert("RGB") as rgb:
-            canvas.paste(rgb, ((print_width_px - img.width) // 2, 0))
+            canvas.paste(rgb, (offset, 0))
         return canvas
 
     @staticmethod
-    def _centers_for_protocol(protocol: str) -> bool:
+    def _pads_for_protocol(protocol: str) -> bool:
         # TSPL places the bitmap with its own coordinates; every other protocol
-        # prints from the raster's own edge, so a narrow label is centred.
+        # prints from the raster's own edge, so a narrow label is padded here.
         return "tspl" not in protocol
 
     @staticmethod
@@ -202,7 +207,7 @@ class PhomemoClient(BasePrinterClient):
         protocol = str(self.hardware_info.get("protocol_family", "legacy")).lower()
         print_width_px = int(self.hardware_info.get("width_px", 384) or 384)
         rotates = self._rotates_for_protocol(protocol)
-        centers = self._centers_for_protocol(protocol)
+        pads = self._pads_for_protocol(protocol)
 
         output_pixels = 0
         rotated_pixels = 0
@@ -215,7 +220,7 @@ class PhomemoClient(BasePrinterClient):
                     output_height,
                     print_width_px,
                 )
-            if centers:
+            if pads:
                 output_width = max(output_width, print_width_px)
             output_pixels = validate_image_budget(
                 output_width,
@@ -443,17 +448,20 @@ class PhomemoClient(BasePrinterClient):
                     )
                     previous_image.close()
 
-                if self._centers_for_protocol(protocol):
+                if self._pads_for_protocol(protocol):
                     previous_image = working_image
-                    working_image = self._center_on_print_width(
-                        previous_image, print_width_px
+                    working_image = self._place_on_head(
+                        previous_image,
+                        print_width_px,
+                        getattr(self.printer_profile, "paper_alignment", None),
                     )
                     if working_image is not previous_image:
                         previous_image.close()
 
                 logger.info(
                     "Phomemo raster: model=%s protocol=%s head=%dpx dpi=%d "
-                    "source=%dx%d sent=%dx%d feed=%d dots (profile=%s settings=%s)",
+                    "source=%dx%d sent=%dx%d align=%s feed=%d dots "
+                    "(profile=%s settings=%s)",
                     self.hardware_info.get("model_id"),
                     protocol,
                     print_width_px,
@@ -462,6 +470,7 @@ class PhomemoClient(BasePrinterClient):
                     source_size[1],
                     working_image.width,
                     working_image.height,
+                    getattr(self.printer_profile, "paper_alignment", None) or "center",
                     feed,
                     getattr(self.printer_profile, "feed_lines", None),
                     getattr(self.settings, "feed_lines", None),

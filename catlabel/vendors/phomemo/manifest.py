@@ -17,6 +17,9 @@ class PhomemoManifest(VendorManifest):
             "energy": {"available": False},
             "density": {"available": True, "min": 1, "max": 8, "default": 6},
             "feed": {"available": True, "default": 32},
+            # Legacy raster jobs pad narrow paper to the head, so where the roll
+            # sits across the head can be chosen per printer.
+            "alignment": {"available": True},
         }
 
     def get_supported_models(self) -> list[dict]:
@@ -35,6 +38,7 @@ class PhomemoManifest(VendorManifest):
                 **self._build_capabilities(),
                 "density": {"available": True, "min": 1, "max": 4, "default": 2},
                 "feed": {"available": False},
+                "alignment": {"available": False},
             },
         }
         # Selected upstream correction 3bd80ba (included in pinned 7be93f5):
