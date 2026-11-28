@@ -34,6 +34,7 @@ from ..services.layout_engine import TEMPLATE_METADATA
 from ..services.prepared_prints import PreparedPrintStore
 from ..services.uploads import convert_uploaded_pdf, store_uploaded_font
 from . import routes_print
+from .frontend_files import FrontendFiles
 from .request_limits import RequestLimitsMiddleware
 from .routes_ai import migrate_legacy_provider
 from .routes_ai import router as ai_router
@@ -450,5 +451,5 @@ async def convert_pdf(file: Annotated[UploadFile, File()]):
 
 if FRONTEND_DIRECTORY.exists():
     app.mount(
-        "/", StaticFiles(directory=str(FRONTEND_DIRECTORY), html=True), name="frontend"
+        "/", FrontendFiles(directory=str(FRONTEND_DIRECTORY), html=True), name="frontend"
     )
