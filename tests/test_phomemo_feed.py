@@ -31,6 +31,12 @@ def _raster_height(sent: list[bytes]) -> int:
     return headers[0][6] | (headers[0][7] << 8)
 
 
+def _m02_feed(sent: list[bytes], image_height: int) -> int:
+    """The M02 feeds only through blank raster rows, never through ESC J."""
+    assert _feed_amounts(sent) == [], f"unexpected ESC J feed: {_feed_amounts(sent)}"
+    return _raster_height(sent) - image_height
+
+
 class PhomemoFeedTests(unittest.TestCase):
     def _client(self, hardware_info: dict, feed_lines) -> PhomemoClient:
         client = PhomemoClient(
@@ -47,18 +53,15 @@ class PhomemoFeedTests(unittest.TestCase):
         client._send = capture
         return client
 
-    def test_m02_feeds_the_configured_amount_instead_of_a_fixed_eight(self) -> None:
-        client = self._client(dict(M02_PRO), 200)
-        asyncio.run(client.print_images([Image.new("RGB", (576, 8), "white")]))
-
-        self.assertEqual(_feed_amounts(self.sent), [200])
-
-    def test_m02_never_sends_more_than_one_feed_command(self) -> None:
-        client = self._client(dict(M02_PRO), 600)
-        asyncio.run(client.print_images([Image.new("RGB", (576, 8), "white")]))
-
-        self.assertEqual(_feed_amounts(self.sent), [255])
-        self.assertEqual(_raster_height(self.sent), 8 + 345)
+    def test_m02_feeds_the_configured_amount_as_blank_rows(self) -> None:
+        # Measured on an M02 Pro: ESC J after the raster moves the paper
+        # unreliably (a later job fed far less than 255 dots), while blank raster
+        # rows always advance it, so the whole feed is sent as rows.
+        for feed in (200, 370, 600):
+            with self.subTest(feed=feed):
+                client = self._client(dict(M02_PRO), feed)
+                asyncio.run(client.print_images([Image.new("RGB", (576, 8), "white")]))
+                self.assertEqual(_m02_feed(self.sent, 8), feed)
 
     def test_m_series_also_splits_long_feeds(self) -> None:
         hardware_info = dict(M02_PRO, model_id="M220", protocol_family="phomemo_m", dpi=203, width_px=576)
@@ -67,40 +70,24 @@ class PhomemoFeedTests(unittest.TestCase):
 
         self.assertEqual(_feed_amounts(self.sent), [255, 45])
 
-    def test_feed_beyond_one_command_is_added_as_blank_rows(self) -> None:
-        # The M02 firmware honours only the first ESC J after a raster, measured on
-        # the hardware: 255+45 and 255+165 advanced the paper by the same amount.
-        client = self._client(dict(M02_PRO), 420)
-        asyncio.run(client.print_images([Image.new("RGB", (576, 120), "white")]))
-
-        self.assertEqual(_feed_amounts(self.sent), [255])
-        self.assertEqual(_raster_height(self.sent), 120 + 165)
-
-    def test_feed_within_one_command_leaves_the_image_alone(self) -> None:
-        client = self._client(dict(M02_PRO), 200)
-        asyncio.run(client.print_images([Image.new("RGB", (576, 120), "white")]))
-
-        self.assertEqual(_feed_amounts(self.sent), [200])
-        self.assertEqual(_raster_height(self.sent), 120)
-
     def test_zero_feed_falls_back_to_the_hardware_default(self) -> None:
         # Zero means "not configured" here, the same convention the energy setting uses.
         client = self._client(dict(M02_PRO), 0)
         asyncio.run(client.print_images([Image.new("RGB", (576, 8), "white")]))
 
-        self.assertEqual(_feed_amounts(self.sent), [32])
+        self.assertEqual(_m02_feed(self.sent, 8), 32)
 
     def test_model_specific_default_feed_is_honoured(self) -> None:
         client = self._client(dict(M02_PRO, default_feed=180), 0)
         asyncio.run(client.print_images([Image.new("RGB", (576, 8), "white")]))
 
-        self.assertEqual(_feed_amounts(self.sent), [180])
+        self.assertEqual(_m02_feed(self.sent, 8), 180)
 
     def test_model_default_outranks_the_global_setting(self) -> None:
         client = self._client(dict(M02_PRO, default_feed=180), 50)
         asyncio.run(client.print_images([Image.new("RGB", (576, 8), "white")]))
 
-        self.assertEqual(_feed_amounts(self.sent), [180])
+        self.assertEqual(_m02_feed(self.sent, 8), 180)
 
     def test_the_printer_profile_still_wins_over_the_model_default(self) -> None:
         client = PhomemoClient(
@@ -117,13 +104,13 @@ class PhomemoFeedTests(unittest.TestCase):
         client._send = capture
         asyncio.run(client.print_images([Image.new("RGB", (576, 8), "white")]))
 
-        self.assertEqual(_feed_amounts(self.sent), [90])
+        self.assertEqual(_m02_feed(self.sent, 8), 90)
 
     def test_models_without_a_declared_feed_keep_using_the_global_setting(self) -> None:
         client = self._client(dict(M02_PRO), 50)
         asyncio.run(client.print_images([Image.new("RGB", (576, 8), "white")]))
 
-        self.assertEqual(_feed_amounts(self.sent), [50])
+        self.assertEqual(_m02_feed(self.sent, 8), 50)
 
 
 if __name__ == "__main__":

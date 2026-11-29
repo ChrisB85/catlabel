@@ -718,12 +718,11 @@ class PhomemoClient(BasePrinterClient):
         feed: int,
         dither: bool = True,
     ) -> None:
-        # Measured on an M02 Pro: only the first ESC J after a raster moves the
-        # paper, so 255+45 and 255+165 dots advanced it by exactly the same
-        # distance. Anything past one command is fed as blank rows, which the
-        # raster path always honours.
-        direct_feed = min(255, max(0, feed))
-        padded = self._append_blank_rows(img, max(0, feed - direct_feed))
+        # Measured on an M02 Pro: ESC J after a raster is unreliable (only the
+        # first one ever moved the paper, and later a 255-dot one moved it far
+        # less), while blank raster rows always advance it. The whole feed is
+        # therefore sent as rows and no ESC J follows.
+        padded = self._append_blank_rows(img, max(0, feed))
         try:
             raster_data, packed_width_bytes, height_lines = self._render_to_raster(
                 padded, dither=dither
@@ -739,9 +738,7 @@ class PhomemoClient(BasePrinterClient):
         await asyncio.sleep(0.05)
         await self._send(CMD.RASTER_HEADER(packed_width_bytes, height_lines))
         await self._send(raster_data)
-        await asyncio.sleep(0.3)
-        await self._feed(direct_feed)
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.8)
 
     async def _print_m04(
         self,
