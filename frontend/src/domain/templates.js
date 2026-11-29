@@ -357,6 +357,10 @@ const LEGACY_FIELD_NAMES = [
   'subtitle_text'
 ];
 
+// Boolean template switches; projects edited through the former text field
+// hold them as the strings "true" and "false".
+export const templateBoolean = (value) => value === true || value === 'true';
+
 const getTemplateMetadata = (templateId) =>
   TEMPLATE_METADATA.find((template) => template.id === templateId) || TEMPLATE_METADATA.find(t => t.id === 'title_subtitle');
 
@@ -367,7 +371,8 @@ const resolveTemplateParams = (item = {}, record = {}) => {
   const mergedParams = {};
 
   (templateMetadata.fields || []).forEach((field) => {
-    mergedParams[field.name] = sourceParams[field.name] ?? item[field.name] ?? field.default ?? '';
+    const value = sourceParams[field.name] ?? item[field.name] ?? field.default ?? '';
+    mergedParams[field.name] = field.type === 'boolean' ? templateBoolean(value) : value;
   });
 
   LEGACY_FIELD_NAMES.forEach((fieldName) => {

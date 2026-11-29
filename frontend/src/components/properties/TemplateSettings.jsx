@@ -1,5 +1,5 @@
 import React, { useId } from 'react';
-import { TEMPLATE_METADATA } from '../../domain/templates';
+import { TEMPLATE_METADATA, templateBoolean } from '../../domain/templates';
 import { inputClass, labelClass } from './styles';
 
 export default function TemplateSettings({ layout, onEject, onChangeParams, onPickIcon, onFormat, onChangeHtml }) {
@@ -80,6 +80,19 @@ export default function TemplateSettings({ layout, onEject, onChangeParams, onPi
                         ))}
                       </select>
                     </div>
+                  );
+                }
+
+                if (field.type === 'boolean') {
+                  return (
+                    <label key={field.name} className="flex items-center gap-2 text-xs font-bold text-neutral-600 dark:text-neutral-400 cursor-pointer border px-3 py-2 border-neutral-200 dark:border-neutral-800 rounded-sm hover:bg-neutral-50 dark:hover:bg-neutral-900">
+                      <input
+                        type="checkbox" name={field.name}
+                        checked={templateBoolean(value)}
+                        onChange={(e) => handleParamChange(e.target.checked)}
+                      />
+                      {field.label}
+                    </label>
                   );
                 }
 
